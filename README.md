@@ -72,11 +72,14 @@ backend/src/factor_lab/
 | POST | `/api/v1/datasets` | сгенерировать синтетический портфель `{name, params}` → 202 |
 | GET | `/api/v1/datasets` | синтетические портфели; `/{id}`, `/{id}/download`, `DELETE /{id}` |
 | GET | `/api/v1/generator/defaults` | параметры генератора по умолчанию |
+| GET | `/api/v1/evolution/defaults` | параметры эволюции портфеля P1 → P2 по умолчанию |
+| POST | `/api/v1/datasets/{id}/evolve` | сгенерировать состояние портфеля P2 на основе P1 (≤1% ротация, досрочка, смена ставок) → 202 |
 | GET | `/api/v1/prepayment` | ставки CPR калькулятора |
-| GET | `/api/v1/targets` | целевые метрики факторной модели |
-| POST | `/api/v1/runs` | запуск прогона `{start, end, frequency, target, explain, dataset, prepayment, prepayment_rates}` → 202 |
+| GET | `/api/v1/targets` | целевые метрики факторной модели (EBM) |
+| POST | `/api/v1/runs` | запуск прогона: таймлайн `{start, end, ...}` или сравнение двух портфелей `{dataset, dataset_after}` / `{dataset, evolve_months, evolution_params, split_curve}` → 202 |
 | GET | `/api/v1/runs` | история |
 | GET | `/api/v1/runs/{id}` | статус, прогресс, результат, объяснения |
+| GET | `/api/v1/runs/{id}/deal-diff` | прямое сравнение сделка-к-сделке (`deal_id`) между P1 и P2 |
 | POST | `/api/v1/runs/{id}/explanations` | объяснение или ответ на вопрос `{question}` |
 | GET | `/api/v1/runs/{id}/export.csv` | отчёт |
 
@@ -89,8 +92,12 @@ backend/src/factor_lab/
 | `CURVES_URL` | `http://localhost:8001` |
 | `DEALS_SOURCE` | `data/deals.csv` (путь или `http(s)://…`) |
 | `INDICATORS_CSV` | `data/indicators.csv` — история ключевой ставки для FLOAT-сделок |
-| `LLM_PROVIDER` | `codex` (`template` — без модели) |
-| `LLM_MODEL`, `LLM_EFFORT` | модель и усилие Codex; пусто — значения Codex по умолчанию |
+| `LLM_PROVIDER` | `template` (`openai` — Qwen/DeepSeek/OpenAI API, `codex` — Codex SDK, `template` — без модели) |
+| `LLM_BASE_URL` | базовый URL OpenAI-compatible API (например `https://api.deepseek.com/v1`) |
+| `LLM_API_KEY` | API-ключ для `LLM_PROVIDER=openai` |
+| `LLM_MODEL` | имя модели (`deepseek-chat`, `qwen-plus`, и т.д.) |
+| `LLM_LANGUAGE` | язык объяснений (`en` или `ru`) |
+| `LLM_EFFORT` | усилие рассуждений для `codex` |
 | `CODEX_HOME` | каталог с `auth.json` для Codex SDK |
 | `DATASETS_DIR` | `data/datasets` — где лежат CSV синтетических портфелей |
 
@@ -104,9 +111,65 @@ backend/src/factor_lab/
 проходят валидацию калькулятора; одинаковые параметры и seed дают тот же файл при любом числе
 процессов. Портфель строится в фоне и выбирается в прогоне полем `dataset`.
 
-## Запуск и тесты
+## Запуск для команды (воспроизведение стенда Prism)
 
-Весь стенд поднимается из корня рабочей папки общим `docker-compose.yml`. Локально:
+Весь стенд поднимается через Docker Compose поверх `ecocapi/common`. Секреты в репозиторий не коммитятся — ключ LLM каждый участник вставляет в свой локальный `.env`.
+
+```bash
+# 1. Склонировать общий стенд и сервисы
+git clone git@github.com:ecocapi/common.git prism && cd prism
+git clone -b feat/integration git@github.com:ecocapi/cashflow-rs.git
+git clone -b feat/integration git@github.com:ecocapi/curve-parser.git
+git clone -b feat/integration git@github.com:larkovandrey2-dev/emae-npv.git
+git clone git@github.com:ecocapi/prism-frontend.git ec-frontend
+
+# 2. Создать .env (вставьте свой API-ключ для LLM; для офлайн-режима поставьте LLM_PROVIDER=template)
+cat <<'EOF' > .env
+LLM_PROVIDER=openai
+LLM_BASE_URL=https://api-ai.mai.ru/v1
+LLM_API_KEY=<ВСТАВЬТЕ_ВАШ_КЛЮЧ>
+LLM_MODEL=deepseek-v4.1-flash
+LLM_LANGUAGE=en
+EOF
+
+# 3. Создать docker-compose.override.yml (проброс LLM-переменных + сертификат Минцифры для MOEX + миграция без ghcr.io)
+cat <<'EOF' > docker-compose.override.yml
+services:
+  curve-migrate:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        psql "$$DATABASE_URL" -v ON_ERROR_STOP=1 -c "create table if not exists schema_migrations (version varchar(128) primary key);"
+        for f in /db/migrations/postgres/*.sql; do
+          v=$$(basename "$$f" | cut -d_ -f1)
+          exists=$$(psql "$$DATABASE_URL" -tAc "select 1 from schema_migrations where version='$$v'")
+          if [ "$$exists" != "1" ]; then
+            sed '/^-- migrate:down/q' "$$f" | grep -v '^-- migrate:' | psql "$$DATABASE_URL" -v ON_ERROR_STOP=1
+            psql "$$DATABASE_URL" -v ON_ERROR_STOP=1 -c "insert into schema_migrations(version) values ('$$v');"
+          fi
+        done
+  curve-parser:
+    environment:
+      SSL_CERT_FILE: /etc/ssl/russian_trusted_root_ca.pem
+    volumes:
+      - ./emae-npv/backend/src/factor_lab/adapters/llm/russian_trusted_root_ca.pem:/etc/ssl/russian_trusted_root_ca.pem:ro
+  analytics:
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api-ai.mai.ru/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash}
+      LLM_LANGUAGE: ${LLM_LANGUAGE:-en}
+EOF
+
+# 4. Собрать и запустить стенд
+docker compose up -d --build
+```
+
+Интерфейс откроется на `http://localhost:8080`, Swagger аналитики — на `http://localhost:8000/docs`.
+
+## Локальный запуск и тесты (без Docker)
 
 ```bash
 cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
@@ -114,9 +177,11 @@ cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements-dev
 PYTHONPATH=src .venv/bin/uvicorn factor_lab.api.app:app --port 8000
 ```
 
-Тесты на синтетике проверяют, что метод находит заложенный порог, насыщение и взаимодействие,
-отличает шумовой признак, сообщает о нехватке данных; сквозной тест прогоняет оркестрацию на
-фейковых портах и проверяет, что вклады Шепли сходятся с изменением ЭКпрбк и NPV.
+Тесты проверяют:
+- эволюцию портфеля `P1 → P2` (ротация ≤ 1%, плановая амортизация, досрочное погашение, смена ставок, реструктуризация сроков);
+- точное 8-факторное разложение Шепли с нулевым остатком и сравнение сделка-к-сделке (`deal_diff`);
+- модель **EBM (`ExplainableBoostingRegressor`)**: обнаружение порогов, насыщения, U-образных форм, взаимодействий (FAST), отбрасывание коллинеарных дубликатов и детекцию нехватки данных;
+- калиброванную уверенность (`decomposition` vs `factor_model`) и факт-чекер чисел LLM (`verification.py`).
 
 ## Ограничения
 

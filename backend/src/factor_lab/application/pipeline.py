@@ -14,12 +14,14 @@ from typing import Any
 
 from ..domain.curves import BASE
 from ..domain.metrics import Valuation
-from ..domain.portfolio import DealRecord
+from ..domain.portfolio import DealRecord, expected_principal_at
 from .analytics.factor_model import PanelSpec, analyze_panel
 from .analytics.panel import FIELD_LABELS, TARGETS, build_panel
 from .decomposition import Decomposer, PeriodState
+from .evolution import EvolutionParams, evolve_deals
 from .explanation import ExplainService
 from .ports import Calculator, CurveService, DealSource, PortfolioSession, RunRepository
+from .two_portfolio import decompose_two_portfolios
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +58,13 @@ class RunRequest:
     currency: str = "RUB"
     # generated portfolio to run on (None: the configured deal source)
     dataset: str | None = None
+    # optional second portfolio state P2 for two-portfolio factor analysis
+    dataset_after: str | None = None
+    # alternatively, evolve P1 forward by N months automatically for two-portfolio analysis
+    evolve_months: int | None = None
+    evolution_params: dict[str, Any] = field(default_factory=dict)
+    # when False (default for two-portfolio runs), curve shift is a single factor instead of 3 buckets
+    split_curve: bool = False
     # behavioural prepayment in the calculator; rates override the standard CPR per model code
     prepayment: bool = True
     prepayment_rates: dict[str, float] = field(default_factory=dict)
@@ -109,22 +118,254 @@ class RunPipeline:
             raise ValueError(f"dates must not be earlier than the deals report date {report_date}")
         return dates
 
-    def run(self, run_id: str, req: RunRequest, source: DealSource | None = None) -> None:
+    def run(
+        self,
+        run_id: str,
+        req: RunRequest,
+        source: DealSource | None = None,
+        source_after: DealSource | None = None,
+    ) -> None:
         try:
-            result = self._run(run_id, req, source or self.deals)
+            result = self._run(run_id, req, source or self.deals, source_after)
             self.repo.complete(run_id, result)
         except Exception as exc:  # the run record must always end in a terminal state
             log.error("run_failed id=%s: %s\n%s", run_id, exc, traceback.format_exc())
             self.repo.fail(run_id, str(exc))
 
-    def _run(self, run_id: str, req: RunRequest, source: DealSource) -> dict[str, Any]:
+    def _run(
+        self,
+        run_id: str,
+        req: RunRequest,
+        source: DealSource,
+        source_after: DealSource | None = None,
+    ) -> dict[str, Any]:
         step = lambda stage, p: self.repo.progress(run_id, stage, p)  # noqa: E731
+        if source_after is not None or req.evolve_months is not None:
+            return self._run_two_portfolios(run_id, req, step, source, source_after)
         prepayment = {"enabled": req.prepayment, "rates": dict(req.prepayment_rates)}
         session = self.calculator.open_portfolio(prepayment)
         try:
             return self._run_in(session, run_id, req, step, source)
         finally:
             session.close()
+
+    @staticmethod
+    def _load_currency_deals(source: DealSource, currency: str) -> tuple[list[DealRecord], str]:
+        deals: list[DealRecord] = []
+        report_dates: set[str] = set()
+        for batch in source.batches(UPLOAD_BATCH):
+            for d in batch:
+                if d.get("currency_id", "").upper() != currency:
+                    continue
+                deals.append(d)
+                rd = (d.get("report_dttm") or "")[:10]
+                if rd:
+                    report_dates.add(rd)
+        if not deals:
+            raise ValueError(f"no {currency} deals in the source")
+        if len(report_dates) != 1:
+            raise ValueError("source deals must share one report date")
+        return deals, next(iter(report_dates))
+
+    def _run_two_portfolios(
+        self,
+        run_id: str,
+        req: RunRequest,
+        step,
+        source_before: DealSource,
+        source_after: DealSource | None,
+    ) -> dict[str, Any]:
+        step("Loading base portfolio (P1)", 0.05)
+        deals_before, date_before = self._load_currency_deals(source_before, req.currency)
+        evolution_summary: dict[str, Any] | None = None
+
+        if source_after is not None:
+            step("Loading comparison portfolio (P2)", 0.12)
+            deals_after, date_after = self._load_currency_deals(source_after, req.currency)
+            after_desc = source_after.describe()
+        else:
+            step(f"Generating evolved portfolio (+{req.evolve_months}M)", 0.12)
+            evo_dict = dict(req.evolution_params or {})
+            evo_dict["months"] = req.evolve_months or evo_dict.get("months", 3)
+            evo_params = EvolutionParams.from_dict(evo_dict)
+            deals_after, evolution_summary = evolve_deals(deals_before, evo_params)
+            date_after = evolution_summary["report_date_to"]
+            after_desc = f"evolved(+{evo_params.months}M)"
+
+        if date_after <= date_before:
+            raise ValueError(f"second portfolio date {date_after} must be after first portfolio date {date_before}")
+
+        step("Fetching market curves", 0.18)
+        curves_before = self.curves.snapshot(date_before)
+        curves_after = self.curves.snapshot(date_after)
+
+        # Pick a deterministic sample of deal_ids for the EBM factor model.
+        rng = random.Random(17)
+        all_ids = sorted({d["deal_id"] for d in deals_before} | {d["deal_id"] for d in deals_after})
+        sample_ids = all_ids if len(all_ids) <= self.panel_sample else rng.sample(all_ids, self.panel_sample)
+        sample_set = set(sample_ids)
+
+        prepayment = {"enabled": req.prepayment, "rates": dict(req.prepayment_rates)}
+        tp = decompose_two_portfolios(
+            deals_before=deals_before,
+            deals_after=deals_after,
+            date_before=date_before,
+            date_after=date_after,
+            curves_before=curves_before,
+            curves_after=curves_after,
+            calculator=self.calculator,
+            curve_service=self.curves,
+            currency=req.currency,
+            prepayment_cfg=prepayment,
+            split_curve=req.split_curve,
+            sample_ids=sample_ids,
+            progress=step,
+        )
+
+        val_b, val_a = tp["valuation_before"], tp["valuation_after"]
+        periods = [
+            {
+                "date": date_before,
+                "curve_date": curves_before.base.trade_date,
+                "deals": tp["valued_before"],
+                "npv_base": val_b.npv_base,
+                "ec": val_b.ec,
+                "worst_scenario": val_b.worst_scenario,
+                "npv": val_b.npv,
+                "dnpv": val_b.dnpv(),
+                "curve": [{"tenor_years": p.tenor_years, "rate": p.rate} for p in curves_before.base.points],
+                "curve_features": curves_before.base.features(),
+            },
+            {
+                "date": date_after,
+                "curve_date": curves_after.base.trade_date,
+                "deals": tp["valued_after"],
+                "npv_base": val_a.npv_base,
+                "ec": val_a.ec,
+                "worst_scenario": val_a.worst_scenario,
+                "npv": val_a.npv,
+                "dnpv": val_a.dnpv(),
+                "curve": [{"tenor_years": p.tenor_years, "rate": p.rate} for p in curves_after.base.points],
+                "curve_features": curves_after.base.features(),
+            },
+        ]
+
+        decomposition = tp["decomposition"]
+        steps = [
+            {
+                "from": date_before,
+                "to": date_after,
+                **{
+                    m: {c["factor"]: c["shapley"] for c in decomposition["metrics"][m]["contributions"]}
+                    | {
+                        "change": decomposition["metrics"][m]["change"],
+                        "residual": decomposition["metrics"][m]["residual"],
+                    }
+                    for m in ("ec", "npv_base")
+                },
+            }
+        ]
+
+        step(f"EBM factor model on {_n(len(sample_ids))} deals", 0.82)
+        by1 = {d["deal_id"]: d for d in deals_before}
+        by2 = {d["deal_id"]: d for d in deals_after}
+        panel_deals_1: list[DealRecord] = []
+        for d in deals_before:
+            if d["deal_id"] not in sample_set:
+                continue
+            row = dict(d)
+            row["prepayment_ratio"] = "0.0"
+            row["rate_change_bp"] = "0.0"
+            row["maturity_shift_months"] = "0.0"
+            row["deal_status"] = "continuing" if d["deal_id"] in by2 else "closing"
+            panel_deals_1.append(row)
+
+        panel_deals_2: list[DealRecord] = []
+        for d in deals_after:
+            if d["deal_id"] not in sample_set:
+                continue
+            row = dict(d)
+            prev = by1.get(d["deal_id"])
+            if prev is None:
+                row["prepayment_ratio"] = "0.0"
+                row["rate_change_bp"] = "0.0"
+                row["maturity_shift_months"] = "0.0"
+                row["deal_status"] = "new"
+            else:
+                p_exp = expected_principal_at(prev, date_after)
+                p2 = float(d.get("current_principal_amt") or 0.0)
+                prepay_r = ((p_exp - p2) / p_exp) if p_exp and p_exp > 0 else 0.0
+                r1 = float(prev.get("interest_rate") or 0.0)
+                r2 = float(d.get("interest_rate") or 0.0)
+                m1 = date.fromisoformat(prev["maturity_dttm"][:10])
+                m2 = date.fromisoformat(d["maturity_dttm"][:10])
+                row["prepayment_ratio"] = f"{prepay_r:.6f}"
+                row["rate_change_bp"] = f"{(r2 - r1) * 10000.0:.2f}"
+                row["maturity_shift_months"] = f"{(m2 - m1).days / 30.4375:.2f}"
+                row["deal_status"] = "continuing"
+            panel_deals_2.append(row)
+
+        panel = build_panel([
+            (date_before, panel_deals_1, val_b, curves_before.base.features()),
+            (date_after, panel_deals_2, val_a, curves_after.base.features()),
+        ])
+        target = req.target if req.target in TARGETS or req.target.startswith("dnpv_") else "dnpv_worst_per_rub"
+        factor_model = analyze_panel(panel, PanelSpec(target=target), FIELD_LABELS)
+        factor_model["sample"] = {"deals": len(sample_ids), "of": len(all_ids)}
+
+        reliability, limitations = self._reliability(
+            decomposition,
+            factor_model,
+            steps,
+            n_periods=2,
+            behaviour=None,
+            loaded=len(deals_before) + len(deals_after),
+            valued=tp["valued_before"] + tp["valued_after"],
+            two_portfolio=True,
+        )
+        if len(sample_ids) < len(all_ids):
+            limitations.append(
+                f"The EBM factor model is trained on a random sample of {_n(len(sample_ids))} of {_n(len(all_ids))} "
+                "deals; totals, Shapley attribution and deal diff cover the full portfolios."
+            )
+
+        result: dict[str, Any] = {
+            "mode": "two_portfolio",
+            "request": req.to_dict(),
+            "source": {
+                "deals": source_before.describe(),
+                "deals_after": after_desc,
+                "dataset": req.dataset,
+                "dataset_after": req.dataset_after,
+                "report_date": date_before,
+                "report_date_after": date_after,
+                "loaded": len(deals_before),
+                "loaded_after": len(deals_after),
+                "valued": tp["valued_before"],
+                "valued_after": tp["valued_after"],
+                "excluded": [],
+                "excluded_total": tp["failed_total"],
+            },
+            "behaviour": {},
+            "evolution": evolution_summary,
+            "periods": periods,
+            "decomposition": decomposition,
+            "deal_diff": tp["deal_diff"],
+            "steps": steps,
+            "factor_model": factor_model,
+            "target": {"id": target, "label": TARGETS.get(target, target)},
+            "reliability": reliability,
+            "limitations": limitations,
+            "scenarios": [s for s in periods[0]["npv"] if s != BASE],
+        }
+        if req.explain:
+            step("LLM summary", 0.92)
+            try:
+                result["explanation"] = self.explainer.explain(run_id, result, None, persist=False)
+            except Exception as exc:
+                result["explanation"] = {"error": str(exc)}
+        step("Done", 1.0)
+        return result
 
     def _upload(self, session: PortfolioSession, currency: str, step, source: DealSource) -> Upload:
         """Streams the source into the calculator in JSON batches, several in flight at once.
@@ -255,7 +496,16 @@ class RunPipeline:
         factor_model["sample"] = {"deals": len(up.sample), "of": up.accepted}
 
         behaviour = sealed.get("behaviour") or {}
-        reliability, limitations = self._reliability(decomposition, factor_model, steps, len(states), behaviour)
+        reliability, limitations = self._reliability(
+            decomposition,
+            factor_model,
+            steps,
+            len(states),
+            behaviour,
+            loaded=up.accepted,
+            valued=sealed["valid"],
+            two_portfolio=False,
+        )
         if len(up.sample) < up.accepted:
             limitations.append(
                 f"The factor model is trained on a random sample of {_n(len(up.sample))} of {_n(up.accepted)} deals; "
@@ -302,43 +552,141 @@ class RunPipeline:
         return out
 
     @staticmethod
-    def _reliability(dec: dict, model: dict, steps: list, n_periods: int,
-                     behaviour: dict | None = None) -> tuple[dict, list[str]]:
-        reasons, limitations = [], []
-        ec = dec["metrics"]["ec"]
-        if abs(ec["change"]) > 0 and abs(ec["residual"]) > 0.01 * abs(ec["change"]):
-            reasons.append("EC attribution does not add up to the observed change")
-        signs = {}
+    def _reliability(
+        dec: dict,
+        model: dict,
+        steps: list,
+        n_periods: int,
+        behaviour: dict | None = None,
+        loaded: int | None = None,
+        valued: int | None = None,
+        two_portfolio: bool = False,
+    ) -> tuple[dict, list[str]]:
+        """Calibrated reliability separating exact Shapley attribution from the EBM surrogate model.
+
+        Market direction flips across months are reported as analytical context, NOT treated as
+        methodological unreliability.
+        """
+        reasons: list[str] = []
+        limitations: list[str] = []
+
+        # 1. Exact Shapley decomposition reliability: residual accuracy + portfolio coverage.
+        res_ratios = []
+        for m_name in ("ec", "npv_base"):
+            m = dec.get("metrics", {}).get(m_name)
+            if not m:
+                continue
+            chg = abs(m.get("change", 0.0))
+            res = abs(m.get("residual", 0.0))
+            res_ratios.append(res / chg if chg > 1e-6 else (0.0 if res <= 1e-6 else 1.0))
+        max_res_ratio = max(res_ratios) if res_ratios else 0.0
+        coverage = (valued / loaded) if (loaded and valued is not None and loaded > 0) else 1.0
+
+        if max_res_ratio > 0.05:
+            decomp_level, decomp_score = "low", max(0.0, 1.0 - max_res_ratio)
+            reasons.append(f"Shapley attribution residual is large ({max_res_ratio * 100:.1f}%)")
+        elif max_res_ratio > 0.01:
+            decomp_level, decomp_score = "medium", 0.8
+            reasons.append(f"Shapley attribution has minor residual ({max_res_ratio * 100:.1f}%)")
+        else:
+            decomp_level, decomp_score = "high", 1.0
+
+        if coverage < 0.80:
+            decomp_level = "low"
+            decomp_score = min(decomp_score, coverage)
+            reasons.append(f"Only {coverage * 100:.1f}% of deals were valued successfully")
+        elif coverage < 0.95:
+            if decomp_level == "high":
+                decomp_level = "medium"
+            decomp_score = min(decomp_score, coverage)
+            reasons.append(f"Valuation coverage is {coverage * 100:.1f}% (< 95%)")
+
+        # 2. EBM surrogate factor model reliability (OOF R² + active-feature rank stability).
+        model_rel = model.get("reliability") or {}
+        verdict = model_rel.get("verdict", "insufficient")
+        model_score = float(model_rel.get("score", 0.0))
+        if verdict == "reliable":
+            model_level = "high"
+        elif verdict in ("weak", "unstable"):
+            model_level = "medium"
+            reasons.extend(model_rel.get("reasons", []))
+        else:
+            model_level = "low"
+            reasons.extend(model_rel.get("reasons", []))
+
+        # Combine into an overall calibrated confidence level and continuous [0, 1] score.
+        if decomp_level == "low":
+            level = "low"
+        elif verdict == "unreliable":
+            level = "low"
+        elif decomp_level == "high" and model_level == "high":
+            level = "high"
+        else:
+            level = "medium"
+        overall_score = round(0.6 * decomp_score + 0.4 * model_score, 3)
+
+        # Analytical context & limitations (informational, do not falsely penalise market volatility).
+        signs: dict[str, set[bool]] = {}
         for s in steps:
             for f, v in s["ec"].items():
                 if f not in ("change", "residual") and abs(v) > 0:
                     signs.setdefault(f, set()).add(v > 0)
-        flip = [f for f, s in signs.items() if len(s) > 1]
+        flip = [f for f, s_set in signs.items() if len(s_set) > 1]
         if flip:
-            limitations.append("Contribution sign flips between adjacent dates for: " + ", ".join(flip))
-        verdict = model.get("reliability", {}).get("verdict", "insufficient")
-        if verdict != "reliable":
-            reasons.extend(model.get("reliability", {}).get("reasons", []))
-        limitations += [
-            "Factor contributions are exact for each pair of dates (the calculator reprices them); "
-            "global importance and response shapes are surrogate-model estimates.",
-        ]
-        prepay = (behaviour or {}).get("prepayment") or {}
-        if prepay.get("enabled") and prepay.get("deals"):
-            deals = _n(prepay["deals"])
             limitations.append(
-                f"Prepayment applied to {deals} deals with a behaviour model: a constant annual CPR per model code, "
-                "the same in every scenario; new business is not modelled.")
-            if prepay.get("unknown_models"):
-                limitations.append("Model codes without a CPR (deals follow the contract schedule): "
-                                   + ", ".join(sorted(prepay["unknown_models"])))
+                "Market/factor direction varied between adjacent dates for: " + ", ".join(flip)
+                + " (reflects period volatility, not attribution error)."
+            )
+        limitations.append(
+            "Shapley factor contributions are exact from calculator repricing; "
+            "feature importance, nonlinear shapes and pairwise interactions come from the EBM (GA²M) model."
+        )
+        if two_portfolio:
+            limitations.append(
+                "Two-portfolio mode compares actual P1 and P2 states (new/closed deals, scheduled roll-down, "
+                "unscheduled prepayment, deal rate changes, and market curve shift)."
+            )
         else:
-            limitations.append("Deals follow the contract schedule: no new business, "
-                               "no prepayment.")
-        if n_periods < 6:
-            limitations.append("Fewer than six dates: stability over time is preliminary.")
+            prepay = (behaviour or {}).get("prepayment") or {}
+            if prepay.get("enabled") and prepay.get("deals"):
+                deals = _n(prepay["deals"])
+                limitations.append(
+                    f"Prepayment applied to {deals} deals with a behaviour model: a constant annual CPR per model code, "
+                    "the same in every scenario; new business is not modelled."
+                )
+                if prepay.get("unknown_models"):
+                    limitations.append(
+                        "Model codes without a CPR (deals follow the contract schedule): "
+                        + ", ".join(sorted(prepay["unknown_models"]))
+                    )
+            else:
+                limitations.append("Deals follow the contract schedule: no new business, no prepayment.")
+        if n_periods < 3 and not two_portfolio:
+            limitations.append("Fewer than three dates: time-series stability is preliminary.")
+        ec = dec["metrics"]["ec"]
         if ec["linear_baseline"]["unexplained_share"] and abs(ec["linear_baseline"]["unexplained_share"]) > 0.1:
-            limitations.append("Isolated effects do not add up to the EC change: nonlinearity "
-                               "(scenario minimum, convexity) or factor interactions.")
-        level = "high" if not reasons and not flip else ("medium" if len(reasons) <= 1 else "low")
-        return {"confidence": level, "reasons": reasons, "factor_model": verdict}, limitations
+            limitations.append(
+                "Isolated effects do not add up to the EC change: nonlinearity "
+                "(scenario minimum, convexity) or factor interactions."
+            )
+
+        reliability = {
+            "confidence": level,
+            "score": overall_score,
+            "reasons": reasons,
+            "factor_model": verdict,
+            "components": {
+                "decomposition": {
+                    "confidence": decomp_level,
+                    "score": round(decomp_score, 3),
+                    "max_residual_share": round(max_res_ratio, 6),
+                    "valuation_coverage": round(coverage, 4),
+                },
+                "factor_model": {
+                    "confidence": model_level,
+                    "verdict": verdict,
+                    "score": round(model_score, 3),
+                },
+            },
+        }
+        return reliability, limitations

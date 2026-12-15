@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from .decomposition import FACTOR_LABELS
+from .two_portfolio import TWO_PORTFOLIO_LABELS
+
+ALL_FACTOR_LABELS = {**FACTOR_LABELS, **TWO_PORTFOLIO_LABELS}
 
 SCENARIO_LABELS = {
     "PARALLEL_UP": "Parallel up",
@@ -78,13 +81,13 @@ def build_facts(result: dict[str, Any]) -> dict[str, Any]:
         if not m:
             continue
         for c in m["contributions"]:
-            label = FACTOR_LABELS[c["factor"]]
+            label = ALL_FACTOR_LABELS.get(c["factor"], c["factor"])
             fb.add(f"{title} Shapley: {label}", c["shapley"], "RUB", money(c["shapley"]),
                    f"decomposition.metrics.{metric}.contributions[{c['factor']}].shapley")
             fb.add(f"{title} isolated: {label}", c["one_at_a_time"], "RUB",
                    money(c["one_at_a_time"]), f"decomposition.metrics.{metric}.contributions[{c['factor']}].one_at_a_time")
         for it in m["interactions"][:2]:
-            a, b = (FACTOR_LABELS[f] for f in it["factors"])
+            a, b = (ALL_FACTOR_LABELS.get(f, f) for f in it["factors"])
             fb.add(f"{title} interaction: {a} × {b}", it["value"], "RUB", money(it["value"]),
                    f"decomposition.metrics.{metric}.interactions")
         fb.add(f"{title} residual", m["residual"], "RUB", money(m["residual"]),
@@ -93,13 +96,27 @@ def build_facts(result: dict[str, Any]) -> dict[str, Any]:
                m["linear_baseline"]["unexplained_share"], "share", pct(m["linear_baseline"]["unexplained_share"]),
                f"decomposition.metrics.{metric}.linear_baseline")
 
+    diff_summary = (result.get("deal_diff") or {}).get("summary")
+    if diff_summary:
+        fb.add("Matured deals count", diff_summary.get("matured", 0), "count", str(diff_summary.get("matured", 0)), "deal_diff.summary.matured")
+        fb.add("New deals count", diff_summary["new"], "count", str(diff_summary["new"]), "deal_diff.summary.new")
+        fb.add("Closed deals count", diff_summary["closed"], "count", str(diff_summary["closed"]), "deal_diff.summary.closed")
+        fb.add("Prepaid deals count", diff_summary["prepaid"], "count", str(diff_summary["prepaid"]), "deal_diff.summary.prepaid")
+        fb.add("Total unscheduled prepayment", diff_summary["prepayment_total"], "RUB",
+               money(diff_summary["prepayment_total"]), "deal_diff.summary.prepayment_total")
+        fb.add("Rate-changed deals count", diff_summary["rate_changed"], "count",
+               str(diff_summary["rate_changed"]), "deal_diff.summary.rate_changed")
+        fb.add("Maturity-restructured deals count", diff_summary.get("maturity_changed", 0), "count",
+               str(diff_summary.get("maturity_changed", 0)), "deal_diff.summary.maturity_changed")
+
     for d in (dec.get("deals") or [])[:3]:
         fb.add(f"Deal {d['deal_id']} NPV change", d["change"], "RUB", money(d["change"]), "decomposition.deals")
 
     model = result.get("factor_model") or {}
     if model.get("models"):
-        fb.add("Boosting R² (CV)", model["models"]["gradient_boosting_r2"],
-               "ratio", num(model["models"]["gradient_boosting_r2"]), "factor_model.models")
+        r2_key = "ebm_r2" if "ebm_r2" in model["models"] else "gradient_boosting_r2"
+        fb.add("EBM R² (CV)", model["models"][r2_key],
+               "ratio", num(model["models"][r2_key]), "factor_model.models")
         fb.add("Linear R² (CV)", model["models"]["linear_r2"], "ratio",
                num(model["models"]["linear_r2"]), "factor_model.models")
     for imp in (model.get("importance") or [])[:5]:

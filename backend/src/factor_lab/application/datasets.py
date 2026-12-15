@@ -10,6 +10,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from .evolution import EvolutionParams, evolve_to_csv
 from .generator import GeneratorParams, generate
 from .ports import DealSource
 
@@ -51,6 +52,43 @@ class DatasetService:
                      time.monotonic() - started)
         except Exception as exc:
             log.error("dataset_failed id=%s: %s\n%s", dataset_id, exc, traceback.format_exc())
+            self.repo.fail(dataset_id, str(exc))
+
+    def start_evolution(self, name: str, base_dataset: str | None, params: EvolutionParams) -> dict[str, Any]:
+        params.validate()
+        src = self.source(base_dataset)
+        summary = src.summary()
+        est_rows = max(1, int(summary.get("count") or 1))
+        meta = {"kind": "evolution", "base_dataset": base_dataset or DEFAULT_SOURCE, **params.to_dict()}
+        record = self.repo.create(name, est_rows, meta)
+        self._pool.submit(self._evolve, record["id"], src, params)
+        return record
+
+    def _evolve(self, dataset_id: str, src: DealSource, params: EvolutionParams) -> None:
+        last = [0.0]
+
+        def progress(written: int) -> None:
+            now = time.monotonic()
+            if now - last[0] > 0.5:
+                last[0] = now
+                self.repo.progress(dataset_id, written)
+
+        try:
+            started = time.monotonic()
+            deals = [d for batch in src.batches(25_000) for d in batch]
+            size, summary = evolve_to_csv(deals, params, self.repo.path_for(dataset_id), progress)
+            self.repo.progress(dataset_id, summary["final_deals"])
+            self.repo.complete(dataset_id, size)
+            log.info(
+                "dataset_evolved id=%s base=%d final=%d bytes=%d s=%.1f",
+                dataset_id,
+                summary["base_deals"],
+                summary["final_deals"],
+                size,
+                time.monotonic() - started,
+            )
+        except Exception as exc:
+            log.error("dataset_evolution_failed id=%s: %s\n%s", dataset_id, exc, traceback.format_exc())
             self.repo.fail(dataset_id, str(exc))
 
     def source(self, dataset_id: str | None) -> DealSource:

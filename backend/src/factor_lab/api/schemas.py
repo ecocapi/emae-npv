@@ -15,6 +15,13 @@ class RunCreate(BaseModel):
     explain: bool = True
     # generated portfolio id; absent or "default" — the configured deal source
     dataset: str | None = Field(None, max_length=40)
+    # optional second portfolio id for two-portfolio comparison (P1 vs P2)
+    dataset_after: str | None = Field(None, max_length=40)
+    # alternatively, auto-evolve P1 forward by N months (1..60) and compare P1 vs P2
+    evolve_months: int | None = Field(None, ge=1, le=60)
+    evolution_params: dict[str, Any] = Field(default_factory=dict)
+    # split market curve into <1Y / 1-5Y / >5Y (False keeps a single Market curve factor)
+    split_curve: bool = False
     prepayment: bool = True
     prepayment_rates: dict[str, float] = Field(default_factory=dict)
 
@@ -36,6 +43,11 @@ class RunCreate(BaseModel):
 
 
 class DatasetCreate(BaseModel):
+    name: str = Field("", max_length=120)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class DatasetEvolve(BaseModel):
     name: str = Field("", max_length=120)
     params: dict[str, Any] = Field(default_factory=dict)
 

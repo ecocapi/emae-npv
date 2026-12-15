@@ -14,8 +14,13 @@ class Settings:
     curves_url: str
     deals_source: str
     indicators_csv: str | None
-    llm_provider: str  # codex | template
+    llm_provider: str  # openai | codex | template
     llm_model: str | None
+    llm_base_url: str | None
+    llm_api_key: str | None
+    llm_language: str
+    llm_ca_bundle: str | None
+    llm_ssl_verify: bool
     llm_effort: str | None
     llm_timeout_s: float
     codex_home: str | None
@@ -27,9 +32,9 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         env = os.environ.get
-        provider = env("LLM_PROVIDER", "codex").strip().lower()
-        if provider not in ("codex", "template"):
-            raise ValueError(f"LLM_PROVIDER={provider!r}: expected codex or template")
+        provider = env("LLM_PROVIDER", "template").strip().lower()
+        if provider not in ("openai", "codex", "template"):
+            raise ValueError(f"LLM_PROVIDER={provider!r}: expected openai, codex or template")
         return cls(
             database_url=env("DATABASE_URL", "postgresql://app:app@localhost:5433/factor_lab"),
             calculator_url=env("CALCULATOR_URL", "http://localhost:8002"),
@@ -38,6 +43,11 @@ class Settings:
             indicators_csv=env("INDICATORS_CSV", str(ROOT.parent / "data" / "indicators.csv")) or None,
             llm_provider=provider,
             llm_model=env("LLM_MODEL") or None,
+            llm_base_url=env("LLM_BASE_URL") or None,
+            llm_api_key=env("LLM_API_KEY") or None,
+            llm_language=env("LLM_LANGUAGE", "en").strip().lower(),
+            llm_ca_bundle=env("LLM_CA_BUNDLE") or None,
+            llm_ssl_verify=env("LLM_SSL_VERIFY", "true").strip().lower() not in ("0", "false", "no"),
             llm_effort=env("LLM_EFFORT") or None,
             llm_timeout_s=float(env("LLM_TIMEOUT_S", "180")),
             codex_home=env("CODEX_HOME") or None,

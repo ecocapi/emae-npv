@@ -617,7 +617,7 @@ class RunPipeline:
         # Combine into an overall calibrated confidence level and continuous [0, 1] score.
         if decomp_level == "low":
             level = "low"
-        elif verdict == "unreliable":
+        elif verdict in ("unreliable", "insufficient"):
             level = "low"
         elif decomp_level == "high" and model_level == "high":
             level = "high"

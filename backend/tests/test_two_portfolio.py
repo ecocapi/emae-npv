@@ -281,6 +281,11 @@ def test_reliability_does_not_penalize_market_sign_flips_and_flags_bad_model():
     assert rel_bad["components"]["factor_model"]["confidence"] == "low"
     assert rel_bad["components"]["decomposition"]["confidence"] == "high"
 
+    # Insufficient data must also downgrade overall confidence to low.
+    insuff_model = {"reliability": {"verdict": "insufficient", "score": 0.0, "reasons": ["too few deals"]}}
+    rel_insuff, _ = RunPipeline._reliability(dec, insuff_model, volatile_steps, n_periods=2, loaded=5, valued=5)
+    assert rel_insuff["confidence"] == "low"
+
 
 def test_openai_compat_json_extraction_strips_think_and_fences():
     raw = """<think>Analyzing facts F1 and F2...</think>

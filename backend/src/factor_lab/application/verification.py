@@ -6,13 +6,23 @@ import re
 from typing import Any
 
 NUMBER = re.compile(
-    r"(?<![\w\[])₽?([-−–]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[-−–]?\d+(?:\.\d+)?)"
-    r"\s*(bn|b|m|k|%|pp|bp)?(?![a-z])",
+    r"(?<![\w\[])₽?([-−–]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[-−–]?\d+(?:[.,]\d+)?)"
+    r"\s*(bn|billion|b|million|m|k|млрд\.?|млн\.?|тыс\.?|%|pp|п\.п\.|bp|б\.п\.)?(?![a-zа-яё])",
     re.IGNORECASE,
 )
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4}")
 FACT_REF = re.compile(r"\[?F\d+\]?")
-MULT = {"bn": 1e9, "b": 1e9, "m": 1e6, "k": 1e3}
+MULT = {
+    "bn": 1e9,
+    "billion": 1e9,
+    "b": 1e9,
+    "млрд": 1e9,
+    "million": 1e6,
+    "m": 1e6,
+    "млн": 1e6,
+    "k": 1e3,
+    "тыс": 1e3,
+}
 
 
 def _candidates(fact: dict[str, Any]) -> list[float]:
@@ -36,10 +46,18 @@ def _candidates(fact: dict[str, Any]) -> list[float]:
 
 def _parse(raw: str, suffix: str | None) -> tuple[float, float]:
     text = raw.replace("−", "-").replace("–", "-")
-    text = text.replace(",", "")
+    if "," in text and "." not in text:
+        parts = text.split(",")
+        # Treat single comma with !=3 trailing digits as decimal comma (e.g. "14,44"), else thousands separator.
+        if len(parts) == 2 and len(parts[1]) != 3:
+            text = f"{parts[0]}.{parts[1]}"
+        else:
+            text = text.replace(",", "")
+    else:
+        text = text.replace(",", "")
     value = float(text)
     decimals = len(text.split(".")[1]) if "." in text else 0
-    mult = MULT.get((suffix or "").lower().rstrip(), 1.0)
+    mult = MULT.get((suffix or "").lower().rstrip(". "), 1.0)
     precision = 0.5 * 10 ** (-decimals) * mult
     return value * mult, precision
 

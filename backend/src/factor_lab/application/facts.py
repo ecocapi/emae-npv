@@ -108,6 +108,8 @@ def build_facts(result: dict[str, Any]) -> dict[str, Any]:
                str(diff_summary["rate_changed"]), "deal_diff.summary.rate_changed")
         fb.add("Maturity-restructured deals count", diff_summary.get("maturity_changed", 0), "count",
                str(diff_summary.get("maturity_changed", 0)), "deal_diff.summary.maturity_changed")
+        fb.add("Total principal change", diff_summary["principal_change"], "RUB",
+               money(diff_summary["principal_change"]), "deal_diff.summary.principal_change")
 
     for d in (dec.get("deals") or [])[:3]:
         fb.add(f"Deal {d['deal_id']} NPV change", d["change"], "RUB", money(d["change"]), "decomposition.deals")
@@ -119,6 +121,9 @@ def build_facts(result: dict[str, Any]) -> dict[str, Any]:
                "ratio", num(model["models"][r2_key]), "factor_model.models")
         fb.add("Linear R² (CV)", model["models"]["linear_r2"], "ratio",
                num(model["models"]["linear_r2"]), "factor_model.models")
+        if "nonlinear_gain" in model["models"]:
+            fb.add("Nonlinear gain (EBM − Linear R²)", model["models"]["nonlinear_gain"], "ratio",
+                   num(model["models"]["nonlinear_gain"]), "factor_model.models.nonlinear_gain")
     for imp in (model.get("importance") or [])[:5]:
         fb.add(f"Importance: {imp['label']}", imp["share"], "share", pct(imp["share"]),
                f"factor_model.importance[{imp['feature']}]")
@@ -160,8 +165,10 @@ def build_facts(result: dict[str, Any]) -> dict[str, Any]:
         "question_scope": "Factor analysis of the change in IRRBB economic capital (EC) and NPV of a bank book",
         "metric_definitions": {
             "EC": "minimum ΔNPV over the six IRRBB stress scenarios; negative means a loss",
-            "Shapley": "exact contribution of a factor group; contributions add up to the metric change",
-            "isolated": "effect of changing only this factor; the gap to the change is nonlinearity and interactions",
+            "Shapley": "exact contribution of a factor group across all coalitions; contributions add up to the metric change with zero residual",
+            "isolated": "effect of changing only this factor (one-at-a-time); the gap to the change measures nonlinearity and interactions",
+            "EBM": "Explainable Boosting Machine (GA²M glass-box model) capturing nonlinear response shapes and pairwise feature interactions",
+            "two_portfolio": "dynamic balance-sheet comparison between portfolio snapshots P1 (t1) and P2 (t2)",
         },
         "facts": fb.items,
         "reliability": reliability,

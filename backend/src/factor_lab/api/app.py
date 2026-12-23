@@ -255,6 +255,26 @@ def create_app(container: Container | None = None) -> FastAPI:
         for a, b in zip(m["ec"]["contributions"], m["npv_base"]["contributions"]):
             w.writerow([a["factor"], f"{a['shapley']:.2f}", f"{a['one_at_a_time']:.2f}",
                         f"{b['shapley']:.2f}", f"{b['one_at_a_time']:.2f}"])
+        w.writerow(["TOTAL_CHANGE", f"{m['ec']['change']:.2f}", f"{m['ec']['linear_baseline']['sum']:.2f}",
+                    f"{m['npv_base']['change']:.2f}", f"{m['npv_base']['linear_baseline']['sum']:.2f}"])
+        w.writerow(["RESIDUAL", f"{m['ec']['residual']:.2f}", f"{m['ec']['linear_baseline']['residual']:.2f}",
+                    f"{m['npv_base']['residual']:.2f}", f"{m['npv_base']['linear_baseline']['residual']:.2f}"])
+
+        ec_inter = m["ec"].get("interactions") or []
+        npv_inter = {tuple(i["factors"]): i["value"] for i in (m["npv_base"].get("interactions") or [])}
+        if ec_inter:
+            w.writerow([])
+            w.writerow(["interaction_pair", "ec_interaction", "npv_interaction"])
+            for it in ec_inter[:10]:
+                pair = tuple(it["factors"])
+                w.writerow([f"{pair[0]} x {pair[1]}", f"{it['value']:.2f}", f"{npv_inter.get(pair, 0.0):.2f}"])
+
+        diff = res.get("deal_diff")
+        if diff:
+            w.writerow([])
+            w.writerow(["deal_diff_metric", "value"])
+            for k, v in diff.get("summary", {}).items():
+                w.writerow([k, f"{v:.2f}" if isinstance(v, float) else str(v)])
         return Response(out.getvalue().encode("utf-8-sig"), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="ec-factor-{run_id[:8]}.csv"'})
 

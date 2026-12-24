@@ -40,3 +40,10 @@ def test_placeholders_expand_and_unknown_ids_are_flagged():
 def test_numbers_inside_text_facts_are_allowed():
     facts = FACTS + [{"id": "F5", "label": "Deals", "value": "54 → 13", "unit": "text", "display": "54 → 13"}]
     assert verify_text(["Fewer deals: 54 → 13 [F5]."], facts)["status"] == "ok"
+
+
+def test_russian_multipliers_and_decimal_comma_are_checked():
+    ok = verify_text(["ЭК изменился на −1,23 млн ₽ [F1], доля 21,5% [F3]."], FACTS)
+    assert ok["status"] == "ok" and ok["checked_numbers"] == 2
+    bad = verify_text(["Капитал вырос на 15 млн ₽."], FACTS)
+    assert bad["status"] == "warnings" and bad["unverified_numbers"] == ["15 млн"]

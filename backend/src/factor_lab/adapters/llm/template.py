@@ -33,8 +33,8 @@ class TemplateExplainer:
         blocks.append(_block("chart", chart="timeline", metric="ec"))
         rel = facts.get("reliability", {})
         if rel.get("confidence") != "high":
-            reasons = rel.get("reasons") or ["model findings are limited"]
-            blocks.append(_block("callout", f"Limited reliability: {reasons[0]}.", tone="warning"))
+            verdict = rel.get("factor_model") or "limited"
+            blocks.append(_block("callout", f"Limited reliability: model verdict is {verdict}; check stability diagnostics.", tone="warning"))
         headline = f"EC changed by {{{{{items[2]['id']}}}}}"
         if question:
             headline = "No LLM available, here are the key facts"

@@ -38,6 +38,12 @@ FIELD_LABELS = {
     "curve_slope": "Curve slope (10Y − 3M)",
     "curve_curvature": "Curve curvature",
     "currency_id": "Currency",
+    "prepayment_ratio": "Prepayment share",
+    "rate_change_bp": "Rate change, bp",
+    "deal_status": "Deal status",
+    "rate_spread_to_curve": "Rate spread to curve",
+    "amortization_progress": "Amortization progress",
+    "maturity_shift_months": "Maturity restructuring, mo",
 }
 
 TARGETS = {
@@ -64,9 +70,21 @@ def build_panel(periods: list[tuple[str, list[DealRecord], Valuation, dict[str, 
             row: dict[str, Any] = {k: v for k, v in deal.items() if k not in SKIP_COLUMNS}
             row["period"] = period
             row.update(curve_features)
+            principal = float(deal.get("current_principal_amt") or 0)
+            start_principal = float(deal.get("start_principal_amt") or 0)
+            if start_principal > 0 and principal >= 0:
+                row["amortization_progress"] = max(0.0, min(1.0, 1.0 - principal / start_principal))
+            if deal.get("interest_rate") and "curve_level" in curve_features:
+                try:
+                    rate = float(deal["interest_rate"])
+                    row["rate_spread_to_curve"] = (
+                        rate if (deal.get("rate_type_cd") or "").upper() == "FLOAT"
+                        else rate - float(curve_features["curve_level"])
+                    )
+                except ValueError:
+                    pass
             row["npv_base"] = npv[BASE]
             row["dnpv_worst"] = npv[worst] - npv[BASE]
-            principal = float(deal.get("current_principal_amt") or 0)
             if principal > 0:
                 row["dnpv_worst_per_rub"] = row["dnpv_worst"] / principal
             for scenario, value in npv.items():

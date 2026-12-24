@@ -13,15 +13,19 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
+from datetime import date
+
 from ..application.analytics.panel import TARGETS
+from ..application.evolution import EvolutionParams
 from ..application.facts import build_facts
-from ..application.generator import GeneratorParams
+from ..application.generator import GeneratorParams, add_months
 from ..application.pipeline import RunRequest
 from ..config import Settings
 from ..container import Container, build
-from .schemas import DatasetCreate, QuestionCreate, RunCreate
+from .schemas import DatasetCreate, DatasetEvolve, QuestionCreate, RunCreate
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logging.getLogger("interpret").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 
@@ -78,6 +82,10 @@ def create_app(container: Container | None = None) -> FastAPI:
     def generator_defaults():
         return GeneratorParams().to_dict()
 
+    @app.get("/api/v1/evolution/defaults")
+    def evolution_defaults():
+        return EvolutionParams().to_dict()
+
     @app.get("/api/v1/prepayment")
     def prepayment_defaults():
         try:
@@ -94,6 +102,15 @@ def create_app(container: Container | None = None) -> FastAPI:
         params = GeneratorParams.from_dict(body.params)  # ValueError -> 422
         name = body.name.strip() or f"Synthetic, {params.rows:,} deals"
         return c().datasets.start(name, params)
+
+    @app.post("/api/v1/datasets/{dataset_id}/evolve", status_code=202)
+    def evolve_dataset(dataset_id: str, body: DatasetEvolve):
+        params = EvolutionParams.from_dict(body.params)  # ValueError -> 422
+        base_id = None if dataset_id in ("", "default") else dataset_id
+        # Validate base dataset exists and is ready before scheduling.
+        source(base_id)
+        label = body.name.strip() or f"Evolved +{params.months}M"
+        return c().datasets.start_evolution(label, base_id, params)
 
     def _dataset(dataset_id: str) -> dict:
         record = c().datasets.repo.get(dataset_id)
@@ -137,6 +154,10 @@ def create_app(container: Container | None = None) -> FastAPI:
             target=body.target,
             explain=body.explain,
             dataset=None if body.dataset in (None, "", "default") else body.dataset,
+            dataset_after=None if body.dataset_after in (None, "") else body.dataset_after,
+            evolve_months=body.evolve_months,
+            evolution_params=body.evolution_params,
+            split_curve=body.split_curve,
             prepayment=body.prepayment,
             prepayment_rates=body.prepayment_rates,
         )
@@ -145,12 +166,26 @@ def create_app(container: Container | None = None) -> FastAPI:
         if not report_dates:
             raise HTTPException(422, detail="no deals in the source")
         report = report_dates[0]
-        try:
-            req_periods = cont.pipeline.periods(req, report)
-        except ValueError as exc:
-            raise HTTPException(422, detail=str(exc)) from exc
+        src_after = None
+        if req.dataset_after is not None:
+            src_after = source(req.dataset_after)
+            after_dates = src_after.summary()["report_dates"]
+            if not after_dates:
+                raise HTTPException(422, detail="no deals in dataset_after")
+            if after_dates[0] <= report:
+                raise HTTPException(422, detail=f"dataset_after report date {after_dates[0]} must be after {report}")
+            req_periods = [report, after_dates[0]]
+        elif req.evolve_months is not None:
+            evo_params = EvolutionParams.from_dict({**req.evolution_params, "months": req.evolve_months})
+            target_d = evo_params.target_date or add_months(date.fromisoformat(report), evo_params.months).isoformat()
+            req_periods = [report, target_d]
+        else:
+            try:
+                req_periods = cont.pipeline.periods(req, report)
+            except ValueError as exc:
+                raise HTTPException(422, detail=str(exc)) from exc
         run_id = cont.repository.create({**req.to_dict(), "periods": req_periods})
-        runner.submit(cont.pipeline.run, run_id, req, src)
+        runner.submit(cont.pipeline.run, run_id, req, src, src_after)
         return {"id": run_id, "status": "running", "periods": req_periods}
 
     @app.get("/api/v1/runs")
@@ -184,6 +219,16 @@ def create_app(container: Container | None = None) -> FastAPI:
             raise HTTPException(409, detail="run is not finished")
         return build_facts(run["result"])["facts"]
 
+    @app.get("/api/v1/runs/{run_id}/deal-diff")
+    def run_deal_diff(run_id: str):
+        run = _run(run_id)
+        if run["status"] != "done":
+            raise HTTPException(409, detail="run is not finished")
+        diff = (run.get("result") or {}).get("deal_diff")
+        if not diff:
+            raise HTTPException(404, detail="deal diff is only available for two-portfolio runs")
+        return diff
+
     @app.post("/api/v1/runs/{run_id}/explanations")
     async def ask(run_id: str, body: QuestionCreate):
         run = _run(run_id)
@@ -210,6 +255,26 @@ def create_app(container: Container | None = None) -> FastAPI:
         for a, b in zip(m["ec"]["contributions"], m["npv_base"]["contributions"]):
             w.writerow([a["factor"], f"{a['shapley']:.2f}", f"{a['one_at_a_time']:.2f}",
                         f"{b['shapley']:.2f}", f"{b['one_at_a_time']:.2f}"])
+        w.writerow(["TOTAL_CHANGE", f"{m['ec']['change']:.2f}", f"{m['ec']['linear_baseline']['sum']:.2f}",
+                    f"{m['npv_base']['change']:.2f}", f"{m['npv_base']['linear_baseline']['sum']:.2f}"])
+        w.writerow(["RESIDUAL", f"{m['ec']['residual']:.2f}", f"{m['ec']['linear_baseline']['residual']:.2f}",
+                    f"{m['npv_base']['residual']:.2f}", f"{m['npv_base']['linear_baseline']['residual']:.2f}"])
+
+        ec_inter = m["ec"].get("interactions") or []
+        npv_inter = {tuple(i["factors"]): i["value"] for i in (m["npv_base"].get("interactions") or [])}
+        if ec_inter:
+            w.writerow([])
+            w.writerow(["interaction_pair", "ec_interaction", "npv_interaction"])
+            for it in ec_inter[:10]:
+                pair = tuple(it["factors"])
+                w.writerow([f"{pair[0]} x {pair[1]}", f"{it['value']:.2f}", f"{npv_inter.get(pair, 0.0):.2f}"])
+
+        diff = res.get("deal_diff")
+        if diff:
+            w.writerow([])
+            w.writerow(["deal_diff_metric", "value"])
+            for k, v in diff.get("summary", {}).items():
+                w.writerow([k, f"{v:.2f}" if isinstance(v, float) else str(v)])
         return Response(out.getvalue().encode("utf-8-sig"), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="ec-factor-{run_id[:8]}.csv"'})
 

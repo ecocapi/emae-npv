@@ -47,7 +47,7 @@ class DatasetService:
         try:
             started = time.monotonic()
             size = generate(params, self.repo.path_for(dataset_id), progress)
-            self.repo.complete(dataset_id, size)
+            self.repo.complete(dataset_id, params.rows, size)
             log.info("dataset_generated id=%s rows=%d bytes=%d s=%.1f", dataset_id, params.rows, size,
                      time.monotonic() - started)
         except Exception as exc:
@@ -77,8 +77,7 @@ class DatasetService:
             started = time.monotonic()
             deals = [d for batch in src.batches(25_000) for d in batch]
             size, summary = evolve_to_csv(deals, params, self.repo.path_for(dataset_id), progress)
-            self.repo.progress(dataset_id, summary["final_deals"])
-            self.repo.complete(dataset_id, size)
+            self.repo.complete(dataset_id, summary["final_deals"], size)
             log.info(
                 "dataset_evolved id=%s base=%d final=%d bytes=%d s=%.1f",
                 dataset_id,

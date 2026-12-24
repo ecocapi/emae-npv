@@ -41,10 +41,11 @@ class PostgresDatasetRepository:
         with self.pool.connection() as c:
             c.execute("UPDATE datasets SET written=%s, updated_at=now() WHERE id=%s", (written, dataset_id))
 
-    def complete(self, dataset_id: str, size: int) -> None:
+    def complete(self, dataset_id: str, rows: int, size: int) -> None:
+        """`rows` is the actual number of deals: an evolved portfolio is created with the size of its base."""
         with self.pool.connection() as c:
-            c.execute("UPDATE datasets SET status='done', written=rows, size_bytes=%s, updated_at=now() WHERE id=%s",
-                      (size, dataset_id))
+            c.execute("UPDATE datasets SET status='done', rows=%s, written=%s, size_bytes=%s, updated_at=now()"
+                      " WHERE id=%s", (rows, rows, size, dataset_id))
 
     def fail(self, dataset_id: str, error: str) -> None:
         with self.pool.connection() as c:

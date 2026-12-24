@@ -25,6 +25,7 @@ class CurveParserClient:
         self.base_url = base_url.rstrip("/")
         self.client = httpx.Client(timeout=timeout_s)
         self._cache: dict[str, ScenarioCurves] = {}
+        self._cache_grid: tuple[float, ...] | None = None
         self._lock = threading.Lock()
 
     def health(self) -> bool:
@@ -56,6 +57,20 @@ class CurveParserClient:
             raise CurveServiceError(f"curve-parser ingest: {r.status_code} {r.text[:300]}")
         return r.json()
 
+    def _forget_other_grid(self) -> None:
+        """Drop cached curves when the service changed its tenors: curves of one run must share a grid."""
+        r = self._get("/api/v1/curves/grid")
+        if r.status_code == 200:
+            grid = tuple(r.json()["tenors_years"])
+        elif r.status_code in (404, 422):  # a service without the endpoint has one fixed grid
+            grid = None
+        else:
+            raise CurveServiceError(f"curve-parser /curves/grid: {r.status_code} {r.text[:300]}")
+        with self._lock:
+            if grid != self._cache_grid:
+                self._cache.clear()
+                self._cache_grid = grid
+
     @staticmethod
     def _parse(payload: dict) -> ScenarioCurves:
         tenors = sorted(payload["tenors"], key=lambda t: t["tenor_years"])
@@ -67,6 +82,7 @@ class CurveParserClient:
         return ScenarioCurves(base, {k: Curve(base.trade_date, tuple(v)) for k, v in shocked.items()})
 
     def snapshot(self, on_or_before: str) -> ScenarioCurves:
+        self._forget_other_grid()
         with self._lock:
             if on_or_before in self._cache:
                 return self._cache[on_or_before]
@@ -84,7 +100,8 @@ class CurveParserClient:
             raise CurveServiceError(f"curve-parser /curves/{trade}: {r.status_code} {r.text[:300]}")
         curves = self._parse(r.json())
         with self._lock:
-            self._cache[on_or_before] = curves
+            if self._cache_grid in (None, tuple(p.tenor_years for p in curves.base.points)):
+                self._cache[on_or_before] = curves
         return curves
 
     def shock(self, base: Curve) -> ScenarioCurves:

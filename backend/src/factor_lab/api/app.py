@@ -22,7 +22,7 @@ from ..application.generator import GeneratorParams, add_months
 from ..application.pipeline import RunRequest
 from ..config import Settings
 from ..container import Container, build
-from .schemas import DatasetCreate, DatasetEvolve, QuestionCreate, RunCreate
+from .schemas import CashflowsCreate, DatasetCreate, DatasetEvolve, QuestionCreate, RunCreate
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logging.getLogger("interpret").setLevel(logging.WARNING)
@@ -77,6 +77,17 @@ def create_app(container: Container | None = None) -> FastAPI:
     def deals(dataset: str | None = None):
         src = source(dataset)
         return {"source": src.describe(), "dataset": dataset or "default", **src.summary()}
+
+    @app.post("/api/v1/portfolio-cashflows", status_code=202)
+    def start_cashflows(body: CashflowsCreate):
+        return c().cashflows.start(source(body.dataset), body.prepayment, body.refresh)
+
+    @app.get("/api/v1/portfolio-cashflows/{job_id}")
+    def cashflows_job(job_id: str):
+        job = c().cashflows.get(job_id)
+        if job is None:
+            raise HTTPException(404, detail="this calculation is no longer known, start it again")
+        return job
 
     @app.get("/api/v1/generator/defaults")
     def generator_defaults():

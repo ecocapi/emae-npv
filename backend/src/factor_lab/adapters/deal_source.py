@@ -148,8 +148,11 @@ class CsvFileDealSource:
         return list(self.rows())
 
     def summary(self) -> dict[str, Any]:
+        return self._summary.get(self.version(), lambda: summarize(self.rows()))
+
+    def version(self) -> tuple[int, int]:
         st = self.path.stat()
-        return self._summary.get((st.st_mtime_ns, st.st_size), lambda: summarize(self.rows()))
+        return st.st_mtime_ns, st.st_size
 
     def describe(self) -> str:
         return f"file://{self.path}"
@@ -176,7 +179,10 @@ class HttpCsvDealSource:
         return list(self.rows())
 
     def summary(self) -> dict[str, Any]:
-        return self._summary.get(int(time.time() // self.summary_ttl_s), lambda: summarize(self.rows()))
+        return self._summary.get(self.version(), lambda: summarize(self.rows()))
+
+    def version(self) -> int:
+        return int(time.time() // self.summary_ttl_s)
 
     def describe(self) -> str:
         return self.url

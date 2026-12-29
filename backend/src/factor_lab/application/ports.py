@@ -18,6 +18,9 @@ class DealSource(Protocol):
     def summary(self) -> dict[str, Any]:
         """Portfolio profile for the UI: counts, report dates, RUB aggregates, largest deals."""
 
+    def version(self) -> Any:
+        """Changes when the deals may have changed."""
+
     def describe(self) -> str: ...
 
 

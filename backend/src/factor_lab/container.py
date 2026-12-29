@@ -16,6 +16,7 @@ from .application.analytics.factor_model import set_fit_workers
 from .application.datasets import DatasetService
 from .application.explanation import ExplainService
 from .application.pipeline import RunPipeline
+from .application.portfolio_cashflows import PortfolioCashflows
 from .config import Settings
 
 
@@ -30,6 +31,7 @@ class Container:
     pipeline: RunPipeline
     primary_explainer: object
     datasets: DatasetService
+    cashflows: PortfolioCashflows
 
 
 def build(settings: Settings) -> Container:
@@ -56,4 +58,5 @@ def build(settings: Settings) -> Container:
     set_fit_workers(settings.fit_workers)
     pipeline = RunPipeline(deals, curves, calculator, repo, explain, settings.workers, settings.panel_sample)
     datasets = DatasetService(PostgresDatasetRepository(repo.pool, settings.datasets_dir), deals, CsvFileDealSource)
-    return Container(settings, repo, calculator, curves, deals, explain, pipeline, primary, datasets)
+    return Container(settings, repo, calculator, curves, deals, explain, pipeline, primary, datasets,
+                     PortfolioCashflows(calculator))

@@ -69,6 +69,7 @@ backend/src/factor_lab/
 | --- | --- | --- |
 | GET | `/api/v1/health` | состояние БД, калькулятора, кривых, LLM |
 | GET | `/api/v1/deals?dataset=` | портфель из источника или синтетический |
+| POST | `/api/v1/portfolio-cashflows` | рассчитать потоки портфеля без прогона и кривых `{dataset, prepayment, refresh}` → 202; состояние — `GET /{job}` |
 | POST | `/api/v1/datasets` | сгенерировать синтетический портфель `{name, params}` → 202 |
 | GET | `/api/v1/datasets` | синтетические портфели; `/{id}`, `/{id}/download`, `DELETE /{id}` |
 | GET | `/api/v1/generator/defaults` | параметры генератора по умолчанию |

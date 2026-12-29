@@ -42,6 +42,14 @@ class RunCreate(BaseModel):
         return v
 
 
+class CashflowsCreate(BaseModel):
+    # generated portfolio id; absent or "default" — the configured deal source
+    dataset: str | None = Field(None, max_length=40)
+    prepayment: bool = True
+    # calculate again even if it was done: the stored cash flows are gone
+    refresh: bool = False
+
+
 class DatasetCreate(BaseModel):
     name: str = Field("", max_length=120)
     params: dict[str, Any] = Field(default_factory=dict)

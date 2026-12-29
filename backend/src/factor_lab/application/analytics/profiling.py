@@ -58,11 +58,15 @@ def profile(X: np.ndarray, y: np.ndarray, features: list[Feature], vocab: dict[s
 
 
 def _varies_within_groups(col: np.ndarray, groups: np.ndarray) -> bool:
-    for g in np.unique(groups):
-        v = col[(groups == g) & ~np.isnan(col)]
-        if len(v) > 1 and np.ptp(v) > 1e-12:
-            return True
-    return False
+    ok = ~np.isnan(col)
+    v = col[ok]
+    _, group = np.unique(groups[ok], return_inverse=True)
+    order = np.argsort(group, kind="stable")
+    starts = np.flatnonzero(np.diff(group[order], prepend=-1))
+    if len(starts) == 0:
+        return False
+    v = v[order]
+    return bool((np.maximum.reduceat(v, starts) - np.minimum.reduceat(v, starts) > 1e-12).any())
 
 
 def _spearman(a: np.ndarray, b: np.ndarray) -> float | None:

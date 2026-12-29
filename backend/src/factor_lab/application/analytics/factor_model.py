@@ -11,7 +11,9 @@ Works for any numeric target and any attribute set (numeric and categorical).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any
 
@@ -111,6 +113,74 @@ class _EBM:
             for fi in feat_indices:
                 imp[fi] += share
         return imp
+
+
+@dataclass(frozen=True)
+class _Panel:
+    X: np.ndarray
+    y: np.ndarray
+    features: list[Feature]
+    vocab: dict[str, list[str]]
+
+
+@dataclass(frozen=True)
+class _Fit:
+    """One independent EBM training: rows to train on and rows to evaluate."""
+
+    train: np.ndarray
+    test: np.ndarray
+    seed: int
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def run(self, panel: _Panel) -> tuple[np.ndarray, np.ndarray]:
+        """Out-of-fold predictions and feature importance."""
+        ebm = _EBM(panel.features, panel.vocab, self.seed, **self.params).fit(panel.X[self.train], panel.y[self.train])
+        X_test = panel.X[self.test]
+        return ebm.predict(X_test), ebm.feature_importance(X_test)
+
+
+@dataclass(frozen=True)
+class _FinalFit:
+    seed: int
+
+    def run(self, panel: _Panel) -> _EBM:
+        return _EBM(panel.features, panel.vocab, self.seed).fit(panel.X, panel.y)
+
+
+_fit_workers = 1
+_worker_panel: _Panel | None = None
+
+
+def set_fit_workers(workers: int) -> None:
+    """How many processes train the EBMs of one panel; 1 trains in this process."""
+    global _fit_workers
+    _fit_workers = max(1, workers)
+
+
+def _init_worker(panel: _Panel) -> None:
+    global _worker_panel
+    _worker_panel = panel
+
+
+def _run_in_worker(task: _Fit | _FinalFit) -> Any:
+    return task.run(_worker_panel)
+
+
+def _run_fits(tasks: list[_Fit | _FinalFit], panel: _Panel) -> list[Any]:
+    workers = min(_fit_workers, len(tasks))
+    if workers == 1:
+        return [t.run(panel) for t in tasks]
+    # Processes, not threads: boosting is a Python loop over tiny native calls, the GIL eats the gain.
+    # The API process is multi-threaded, so it must not fork: it spawns one helper, and the helper forks
+    # the workers, which share its libraries and the panel. All that memory is freed with the helper.
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as helper:
+        return helper.submit(_run_forked, tasks, panel, workers).result()
+
+
+def _run_forked(tasks: list[_Fit | _FinalFit], panel: _Panel, workers: int) -> list[Any]:
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork"),
+                             initializer=_init_worker, initargs=(panel,)) as pool:
+        return list(pool.map(_run_in_worker, tasks))
 
 
 class _Linear:
@@ -332,6 +402,22 @@ def _drop_collinear(
     return X[:, keep], [features[j] for j in keep]
 
 
+def _time_halves(times: np.ndarray, groups: np.ndarray, period_order: list[str],
+                 seed: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Train/test rows of the early and the late half (needs >= 4 periods so both halves vary in time)."""
+    if len(period_order) < 4:
+        return []
+    early = np.isin(times, period_order[: len(period_order) // 2])
+    halves = []
+    for rows in (np.where(early)[0], np.where(~early)[0]):
+        if len(rows) < 16 or len(np.unique(groups[rows])) < 4:
+            return []
+        train, test = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=seed)
+                           .split(rows, groups=groups[rows]))
+        halves.append((rows[train], rows[test]))
+    return halves
+
+
 def analyze_panel(rows: list[dict], spec: PanelSpec, labels: dict[str, str] | None = None,
                   seed: int = 7) -> dict[str, Any]:
     labels = labels or {}
@@ -375,14 +461,31 @@ def analyze_panel(rows: list[dict], spec: PanelSpec, labels: dict[str, str] | No
 
     # Grouped CV: a deal never sits in train and test simultaneously.
     k = min(5, n_groups)
+    folds = list(GroupKFold(n_splits=k).split(X, y, groups))
+    # Hyperparameter sensitivity and time-split stability are out-of-fold too (never evaluated in-sample).
+    tr_idx, val_idx = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=seed).split(X, y, groups))
+    period_order = sorted(np.unique(times))
+    halves = _time_halves(times, groups, period_order, seed)
+
+    # The slowest fits go first so that the workers finish together.
+    results = _run_fits([
+        _Fit(tr_idx, val_idx, seed + 2, {"max_bins": 128, "learning_rate": 0.03, "max_leaves": 4}),
+        _FinalFit(seed),
+        *(_Fit(train, test, seed) for train, test in folds),
+        _Fit(tr_idx, val_idx, seed),
+        _Fit(tr_idx, val_idx, seed + 1, {"max_bins": 32, "learning_rate": 0.08, "max_leaves": 2}),
+        *(_Fit(train, test, seed) for train, test in halves),
+    ], _Panel(X, y, features, vocab))
+    (_, slow_val), final, *rest = results
+    fold_fits, ((_, main_val), (_, fast_val)), half_fits = rest[:k], rest[k:k + 2], rest[k + 2:]
+
     oof_ebm, oof_lin = np.zeros_like(y), np.zeros_like(y)
     fold_importance = []
     rng = np.random.default_rng(seed)
-    for train, test in GroupKFold(n_splits=k).split(X, y, groups):
-        ebm = _EBM(features, vocab, seed).fit(X[train], y[train])
+    for (train, test), (predicted, importance) in zip(folds, fold_fits):
         lin = _Linear(cat_mask, [len(vocab.get(n, [])) for n in names]).fit(X[train], y[train])
-        oof_ebm[test], oof_lin[test] = ebm.predict(X[test]), lin.predict(X[test])
-        fold_importance.append(ebm.feature_importance(X[test]))
+        oof_ebm[test], oof_lin[test] = predicted, lin.predict(X[test])
+        fold_importance.append(importance)
 
     r2_ebm, r2_lin = float(r2_score(y, oof_ebm)), float(r2_score(y, oof_lin))
     out["models"] = {
@@ -394,37 +497,13 @@ def analyze_panel(rows: list[dict], spec: PanelSpec, labels: dict[str, str] | No
         "nonlinear_gain": r2_ebm - r2_lin,
     }
 
-    final = _EBM(features, vocab, seed).fit(X, y)
     fi = np.vstack(fold_importance)
     mean_imp = fi.mean(axis=0)
     share = mean_imp / mean_imp.sum() if mean_imp.sum() > 0 else mean_imp
     fold_rank = [_rank_corr(fi[i], fi[j]) for i, j in combinations(range(len(fi)), 2)]
 
-    # Out-of-fold hyperparameter sensitivity (never evaluated in-sample).
-    gss = GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=seed)
-    tr_idx, val_idx = next(gss.split(X, y, groups))
-    main_val = _EBM(features, vocab, seed).fit(X[tr_idx], y[tr_idx]).feature_importance(X[val_idx])
-    alt_vals = [
-        _EBM(features, vocab, seed + 1, max_bins=32, learning_rate=0.08, max_leaves=2).fit(X[tr_idx], y[tr_idx]).feature_importance(X[val_idx]),
-        _EBM(features, vocab, seed + 2, max_bins=128, learning_rate=0.03, max_leaves=4).fit(X[tr_idx], y[tr_idx]).feature_importance(X[val_idx]),
-    ]
-    param_rank = [_rank_corr(main_val, a) for a in alt_vals]
-
-    # Out-of-fold time-split stability (requires >= 4 periods so both halves have time variation).
-    period_order = sorted(np.unique(times))
-    time_rank = None
-    if len(period_order) >= 4:
-        mid = len(period_order) // 2
-        early = np.isin(times, period_order[:mid])
-        late = ~early
-        if early.sum() >= 16 and late.sum() >= 16:
-            early_groups, late_groups = groups[early], groups[late]
-            if len(np.unique(early_groups)) >= 4 and len(np.unique(late_groups)) >= 4:
-                et, ev = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=seed).split(X[early], y[early], early_groups))
-                lt, lv = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=seed).split(X[late], y[late], late_groups))
-                ie = _EBM(features, vocab, seed).fit(X[early][et], y[early][et]).feature_importance(X[early][ev])
-                il = _EBM(features, vocab, seed).fit(X[late][lt], y[late][lt]).feature_importance(X[late][lv])
-                time_rank = _rank_corr(ie, il)
+    param_rank = [_rank_corr(main_val, a) for a in (fast_val, slow_val)]
+    time_rank = _rank_corr(half_fits[0][1], half_fits[1][1]) if half_fits else None
 
     order = np.argsort(-mean_imp)
     top_k = min(3, len(order))

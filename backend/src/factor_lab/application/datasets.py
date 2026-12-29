@@ -8,6 +8,7 @@ import time
 import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 from typing import Any
 
 from .evolution import EvolutionParams, evolve_to_csv
@@ -17,6 +18,7 @@ from .ports import DealSource
 log = logging.getLogger(__name__)
 
 DEFAULT_SOURCE = "default"
+READ_BATCH = 5_000
 
 
 class DatasetService:
@@ -75,8 +77,7 @@ class DatasetService:
 
         try:
             started = time.monotonic()
-            deals = [d for batch in src.batches(25_000) for d in batch]
-            size, summary = evolve_to_csv(deals, params, self.repo.path_for(dataset_id), progress)
+            size, summary = evolve_to_csv(lambda: chain.from_iterable(src.batches(READ_BATCH)), params, self.repo.path_for(dataset_id), progress)
             self.repo.complete(dataset_id, summary["final_deals"], size)
             log.info(
                 "dataset_evolved id=%s base=%d final=%d bytes=%d s=%.1f",

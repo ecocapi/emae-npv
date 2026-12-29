@@ -56,8 +56,8 @@ def test_evolution_is_reproducible_and_writes_valid_csv(tmp_path):
     base = _base_deals(tmp_path, n=100)
     params = EvolutionParams(months=6, close_share=0.01, new_share=0.01, seed=7)
     out1, out2 = tmp_path / "p2_a.csv", tmp_path / "p2_b.csv"
-    size1, s1 = evolve_to_csv(base, params, out1)
-    size2, s2 = evolve_to_csv(base, params, out2)
+    size1, s1 = evolve_to_csv(lambda: base, params, out1)
+    size2, s2 = evolve_to_csv(lambda: base, params, out2)
     assert size1 == size2 and s1 == s2
     loaded = CsvFileDealSource(str(out1)).load()
     assert len(loaded) == s1["final_deals"]

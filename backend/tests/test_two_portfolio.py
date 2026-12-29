@@ -8,9 +8,9 @@ from factor_lab.adapters.llm.template import TemplateExplainer
 from factor_lab.application.evolution import EvolutionParams, evolve_deals
 from factor_lab.application.explanation import ExplainService
 from factor_lab.application.pipeline import RunPipeline, RunRequest
-from factor_lab.application.ports import DealValues, PortfolioValuation
+from factor_lab.application.ports import DealValues, GroupTotals, PortfolioValuation
 from factor_lab.application.two_portfolio import TWO_PORTFOLIO_FACTORS, TWO_PORTFOLIO_SPLIT_FACTORS
-from factor_lab.domain.curves import BASE, Curve, CurvePoint, ScenarioCurves
+from factor_lab.domain.curves import Curve, CurvePoint, ScenarioCurves
 
 TENORS = [0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20]
 SHOCKS = {
@@ -95,19 +95,27 @@ class AccurateMockSession:
 
     def __init__(self):
         self.deals = {}
+        self.group = {}
         self.closed = False
 
-    def upload(self, deals, currency):
-        ok = [d for d in deals if d.get("currency_id") == currency]
+    def upload(self, deals, currency, group=None):
+        mine = [d for d in deals if d.get("currency_id") == currency]
+        ok = [d for d in mine if d.get("day_convention_cd") != "BAD"]
+        bad = [{"deal_id": d["deal_id"], "error": "unknown day convention"} for d in mine if d not in ok]
         self.deals.update({d["deal_id"]: d for d in ok})
-        return {"accepted": len(ok), "skipped": len(deals) - len(ok), "rejected_total": 0, "rejected": [], "total": len(self.deals)}
+        self.group.update({d["deal_id"]: group for d in ok})
+        return {"accepted": len(ok), "skipped": len(deals) - len(mine), "rejected_total": len(bad), "rejected": bad,
+                "total": len(self.deals)}
 
     def seal(self, dates):
+        assert self.deals, "like the calculator: an empty portfolio cannot be sealed"
         return {"deals": len(self.deals), "valid": len(self.deals), "failed_total": 0, "failures": []}
 
     def value(self, as_of, sets, sample_ids=None, only_ids=None, keep=None):
         t = date.fromisoformat(as_of)
         totals = {name: {s: 0.0 for s in curves} for name, curves in sets}
+        groups = {g: GroupTotals(0, {name: {s: 0.0 for s in curves} for name, curves in sets})
+                  for g in self.group.values() if g is not None}
         deals_out = {}
         valued = matured = 0
         for k, d in self.deals.items():
@@ -133,10 +141,14 @@ class AccurateMockSession:
             for (name, _), npv in zip(sets, per_set):
                 for s, v in npv.items():
                     totals[name][s] += v
+                    if self.group[k] is not None:
+                        groups[self.group[k]].totals[name][s] += v
             valued += 1
+            if self.group[k] is not None:
+                groups[self.group[k]].valued += 1
             if only_ids is not None or sample_ids is None or k in sample_ids:
                 deals_out[k] = DealValues(p, per_set)
-        return PortfolioValuation(as_of, valued, matured, 0, {}, totals, deals_out)
+        return PortfolioValuation(as_of, valued, matured, 0, {}, totals, deals_out, groups)
 
     def movers(self, from_key, to_key, n):
         return []
@@ -146,7 +158,7 @@ class AccurateMockSession:
 
 
 class MockCalc:
-    def open_portfolio(self, prepayment=None):
+    def open_portfolio(self, prepayment=None, keep_cashflows=True):
         return AccurateMockSession()
 
     def health(self):
@@ -309,3 +321,107 @@ def test_openai_compat_json_extraction_strips_think_and_fences():
     assert not exp.available()
     exp_ok = OpenAICompatExplainer("https://api.deepseek.com/v1", "sk-test", "deepseek-chat")
     assert exp_ok.available()
+
+
+def test_large_portfolio_gets_deal_values_under_the_final_curves(monkeypatch):
+    """Above the size limit only some deals get values, and those must cover both states."""
+    from factor_lab.application import two_portfolio
+
+    class FirstSetOnly(AccurateMockSession):
+        """Like the calculator: a request without `only_ids` returns no deals under later curve sets."""
+
+        def value(self, as_of, sets, sample_ids=None, only_ids=None, keep=None):
+            return super().value(as_of, sets, sample_ids=sample_ids or [], only_ids=only_ids, keep=keep)
+
+    class Calc(MockCalc):
+        def open_portfolio(self, prepayment=None, keep_cashflows=True):
+            return FirstSetOnly()
+
+    monkeypatch.setattr(two_portfolio, "MAX_DEAL_VALUES", 20)
+    repo = Repo()
+    t = TemplateExplainer()
+    pipe = RunPipeline(MemorySource(_make_portfolio(n=60), "P1"), Curves(), Calc(), repo, ExplainService(t, t, repo),
+                       panel_sample=30)
+    pipe.run("r", RunRequest(evolve_months=3, explain=False))
+    run = repo.runs["r"]
+    assert run["status"] == "done", run.get("error")
+    res = run["result"]
+    assert res["deal_diff"]["deals_total"] == res["deal_diff"]["summary"]["total_before"] + res["deal_diff"]["summary"]["new"]
+    assert any(d["status"] == "continuing" and d["npv_base_after"] > 0 for d in res["deal_diff"]["deals"])
+    assert res["factor_model"]["profile"]["periods"] == 2
+
+
+class RecordingCalc(MockCalc):
+    """Remembers every portfolio with what was uploaded to it."""
+
+    def __init__(self):
+        self.sessions = []
+
+    def open_portfolio(self, prepayment=None, keep_cashflows=True):
+        assert all(s.closed for s in self.sessions), "one portfolio is open at a time"
+        session = AccurateMockSession()
+        session.keep = keep_cashflows
+        session.seal = lambda dates: {**AccurateMockSession.seal(session, dates),
+                                      "cashflows": f"cf{len(self.sessions)}" if keep_cashflows else None}
+        self.sessions.append(session)
+        return session
+
+
+def _compare(p1, p2, calc):
+    repo = Repo()
+    pipe = RunPipeline(MemorySource(p1, "P1"), Curves(), calc, repo, None, panel_sample=30)
+    pipe.run("r", RunRequest(dataset_after="p2", explain=False), MemorySource(p1, "P1"), MemorySource(p2, "P2"))
+    run = repo.runs["r"]
+    assert run["status"] == "done", run.get("error")
+    return run["result"]
+
+
+def _after(p1, **params):
+    shares = {"close_share": 0, "new_share": 0, "prepay_share": 0, "rate_change_share": 0, "maturity_change_share": 0}
+    return evolve_deals(p1, EvolutionParams(months=3, **{**shares, **params}))[0]
+
+
+def test_each_portfolio_is_uploaded_once_and_its_cash_flows_are_kept():
+    p1 = _make_portfolio(n=40)
+    p2 = _after(p1, close_share=0.05, new_share=0.05, prepay_share=0.25, rate_change_share=0.2)
+    calc = RecordingCalc()
+    res = _compare(p1, p2, calc)
+
+    kept = [s for s in calc.sessions if s.keep]
+    assert [s.deals for s in kept] == [{d["deal_id"]: d for d in p} for p in (p1, p2)]
+    assert res["cashflows"] == [{"date": "2022-08-31", "id": "cf1"}, {"date": "2022-11-30", "id": "cf2"}]
+    # the intermediate states hold only deals with changes
+    summary = res["deal_diff"]["summary"]
+    changed = summary["continuing"] - summary["unchanged_schedule"]
+    assert 0 < max(len(s.deals) for s in calc.sessions if not s.keep) <= changed
+    assert all(s.closed for s in calc.sessions)
+
+
+def test_differences_below_the_tolerance_count_as_passage_of_time():
+    p1 = _make_portfolio(n=40)
+    exact = _after(p1, rate_change_share=0.3)
+    shifted = [{**d, "current_principal_amt": f"{float(d['current_principal_amt']) - 0.5:.2f}"} for d in exact]
+    a, b = _compare(p1, exact, MockCalc()), _compare(p1, shifted, MockCalc())
+
+    assert b["periods"][1]["npv_base"] < a["periods"][1]["npv_base"]  # P2 is valued as it is
+    m_a, m_b = (r["decomposition"]["metrics"]["npv_base"] for r in (a, b))
+    assert abs(m_b["residual"]) < 1e-6
+    was, now = ({c["factor"]: c["shapley"] for c in m["contributions"]} for m in (m_a, m_b))
+    shift = m_b["change"] - m_a["change"]
+    assert now["prepayment"] == 0
+    assert abs(now["rate_change"] - was["rate_change"]) < 0.05 * abs(shift)
+    time_and_curve = sum(now[f] - was[f] for f in ("scheduled_amort", "market_curve"))
+    assert abs(time_and_curve - shift) < 0.05 * abs(shift)
+
+
+def test_rejected_deals_are_counted_once_per_portfolio():
+    p1 = _make_portfolio(n=40)
+    p2 = _after(p1)
+    # the only deal with a rate change is one the calculator rejects in either state
+    for deals in (p1, p2):
+        next(d for d in deals if d["deal_id"] == "7")["day_convention_cd"] = "BAD"
+    next(d for d in p2 if d["deal_id"] == "7")["interest_rate"] = "0.2"
+    res = _compare(p1, p2, MockCalc())
+    assert res["source"]["excluded_total"] == 2
+    assert (res["source"]["valued"], res["source"]["valued_after"]) == (39, 37)
+    assert abs(res["decomposition"]["metrics"]["ec"]["residual"]) < 1e-6

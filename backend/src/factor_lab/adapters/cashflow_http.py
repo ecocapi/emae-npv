@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 
-from ..application.ports import CalculatorResult, CurveSets, DealValues, PortfolioValuation
+from ..application.ports import CalculatorResult, CurveSets, DealValues, GroupTotals, PortfolioValuation
 from ..domain.curves import Curve
 from ..domain.metrics import Valuation
 from ..domain.portfolio import DealRecord, ScheduledFlow
@@ -36,13 +36,15 @@ class HttpPortfolioSession:
     """Portfolio held by cashflow-rs (`/api/v1/portfolios`): JSON batches in, totals out."""
 
     def __init__(self, client: httpx.Client, base_url: str, indicators: list[dict], retries: int = 2,
-                 prepayment: dict | None = None):
+                 prepayment: dict | None = None, keep_cashflows: bool = True):
         self.client = client
         self.base = base_url
         self.retries = retries
         body: dict = {"indicators": indicators}
         if prepayment is not None:
             body["prepayment"] = prepayment
+        if not keep_cashflows:
+            body["keep_cashflows"] = False
         created = self._call("POST", "/api/v1/portfolios", body)
         self.id = created["id"]
         self.path = f"/api/v1/portfolios/{self.id}"
@@ -59,8 +61,11 @@ class HttpPortfolioSession:
             raise CalculatorError(f"calculator returned {r.status_code}: {r.text[:500]}")
         return r.json() if r.content else None
 
-    def upload(self, deals: list[DealRecord], currency: str) -> dict:
-        return self._call("POST", f"{self.path}/deals", {"deals": deals, "currency": currency})
+    def upload(self, deals: list[DealRecord], currency: str, group: str | None = None) -> dict:
+        body: dict = {"deals": deals, "currency": currency}
+        if group is not None:
+            body["group"] = group
+        return self._call("POST", f"{self.path}/deals", body)
 
     def seal(self, dates: list[str]) -> dict:
         return self._call("POST", f"{self.path}/seal", {"dates": dates})
@@ -86,6 +91,8 @@ class HttpPortfolioSession:
             failures={str(f["deal_id"]): f["error"] for f in data["failures"]},
             totals={s["name"]: s["npv"] for s in data["sets"]},
             deals={str(d["deal_id"]): DealValues(d["outstanding"], d["npv"]) for d in data["deals"]},
+            groups={g["name"]: GroupTotals(g["valued"], {s["name"]: s["npv"] for s in g["sets"]})
+                    for g in data.get("groups", [])},
         )
 
     def movers(self, from_key: str, to_key: str, n: int) -> list[dict]:
@@ -119,8 +126,9 @@ class CashflowHttpCalculator:
                     {"effective_date": row["effective_date"], "rate_percent": float(row["rate_percent"])})
         return [{"code": c, "points": pts} for c, pts in series.items()]
 
-    def open_portfolio(self, prepayment: dict | None = None) -> HttpPortfolioSession:
-        return HttpPortfolioSession(self.client, self.base_url, self.indicators, prepayment=prepayment)
+    def open_portfolio(self, prepayment: dict | None = None, keep_cashflows: bool = True) -> HttpPortfolioSession:
+        return HttpPortfolioSession(self.client, self.base_url, self.indicators, prepayment=prepayment,
+                                    keep_cashflows=keep_cashflows)
 
     def prepayment_defaults(self) -> dict:
         r = self.client.get(f"{self.base_url}/api/v1/prepayment", timeout=5)

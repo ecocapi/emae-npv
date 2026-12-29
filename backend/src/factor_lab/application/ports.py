@@ -44,6 +44,14 @@ class DealValues:
 
 
 @dataclass
+class GroupTotals:
+    """Totals of the deals uploaded under one group name."""
+
+    valued: int
+    totals: dict[str, dict[str, float]]  # curve set name -> {scenario: npv}
+
+
+@dataclass
 class PortfolioValuation:
     """Totals of one valuation request; per-deal values only for the deals asked for."""
 
@@ -54,6 +62,7 @@ class PortfolioValuation:
     failures: dict[str, str]
     totals: dict[str, dict[str, float]]  # curve set name -> {scenario: npv}
     deals: dict[str, DealValues] = field(default_factory=dict)
+    groups: dict[str, GroupTotals] = field(default_factory=dict)
 
 
 CurveSets = list[tuple[str, dict[str, Curve]]]
@@ -62,10 +71,12 @@ CurveSets = list[tuple[str, dict[str, Curve]]]
 class PortfolioSession(Protocol):
     """A portfolio held by the calculator: uploaded once, valued many times."""
 
-    def upload(self, deals: list[DealRecord], currency: str) -> dict[str, Any]: ...
+    def upload(self, deals: list[DealRecord], currency: str, group: str | None = None) -> dict[str, Any]:
+        """Adds a batch; valuations return separate totals of the deals of every `group`."""
 
     def seal(self, dates: list[str]) -> dict[str, Any]:
-        """Builds base schedules and balances on `dates`; returns valid/failed counts."""
+        """Builds base schedules and balances on `dates`; returns valid/failed counts and the
+        id of the stored cash flows (`cashflows`, None when they were not stored)."""
 
     def value(self, as_of: str, sets: CurveSets, sample_ids: list[str] | None = None,
               only_ids: list[str] | None = None, keep: str | None = None) -> PortfolioValuation:
@@ -78,8 +89,12 @@ class PortfolioSession(Protocol):
 
 
 class Calculator(Protocol):
-    def open_portfolio(self, prepayment: dict[str, Any] | None = None) -> PortfolioSession:
-        """`prepayment`: {"enabled": bool, "rates": {model code: annual CPR}}; None — calculator default."""
+    def open_portfolio(self, prepayment: dict[str, Any] | None = None,
+                       keep_cashflows: bool = True) -> PortfolioSession:
+        """`prepayment`: {"enabled": bool, "rates": {model code: annual CPR}}; None — calculator default.
+
+        `keep_cashflows`: payment schedules stay readable after the session is closed.
+        """
 
     def health(self) -> bool: ...
 

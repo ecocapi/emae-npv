@@ -6,8 +6,7 @@ import logging
 import random
 import traceback
 from calendar import monthrange
-from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -18,15 +17,15 @@ from ..domain.portfolio import DealRecord, expected_principal_at
 from .analytics.factor_model import PanelSpec, analyze_panel
 from .analytics.panel import FIELD_LABELS, TARGETS, build_panel
 from .decomposition import Decomposer, PeriodState
-from .evolution import EvolutionParams, evolve_deals
+from .deal_pair import DealPair
+from .evolution import Evolution, EvolutionParams
 from .explanation import ExplainService
 from .ports import Calculator, CurveService, DealSource, PortfolioSession, RunRepository
 from .two_portfolio import decompose_two_portfolios
+from .upload import UPLOAD_BATCH, upload_batches
 
 log = logging.getLogger(__name__)
 
-UPLOAD_BATCH = 25_000  # deals per JSON request to the calculator (~15 MB)
-UPLOAD_PARALLEL = 4  # upload requests in flight at once
 MAX_EXCLUDED = 200  # excluded deals listed in the result; the rest are only counted
 
 
@@ -150,25 +149,35 @@ class RunPipeline:
             session.close()
 
     @staticmethod
-    def _load_currency_deals(source: DealSource, currency: str) -> tuple[list[DealRecord], str]:
-        deals: list[DealRecord] = []
+    def _load_currency_deals(pair: DealPair, state: str, source: DealSource, currency: str) -> tuple[int, str]:
+        """Streams the deals of `currency` into the pair; returns their number and report date."""
         report_dates: set[str] = set()
-        for batch in source.batches(UPLOAD_BATCH):
-            for d in batch:
-                if d.get("currency_id", "").upper() != currency:
-                    continue
-                deals.append(d)
-                rd = (d.get("report_dttm") or "")[:10]
-                if rd:
-                    report_dates.add(rd)
-        if not deals:
+
+        def rows() -> Iterator[DealRecord]:
+            for batch in source.batches(UPLOAD_BATCH):
+                for d in batch:
+                    if d.get("currency_id", "").upper() != currency:
+                        continue
+                    rd = (d.get("report_dttm") or "")[:10]
+                    if rd:
+                        report_dates.add(rd)
+                    yield d
+
+        count = pair.load(state, rows())
+        if not count:
             raise ValueError(f"no {currency} deals in the source")
         if len(report_dates) != 1:
             raise ValueError("source deals must share one report date")
-        return deals, next(iter(report_dates))
+        return count, next(iter(report_dates))
 
-    def _run_two_portfolios(
+    def _run_two_portfolios(self, run_id: str, req: RunRequest, step, source_before: DealSource,
+                            source_after: DealSource | None) -> dict[str, Any]:
+        with DealPair() as pair:
+            return self._compare(pair, run_id, req, step, source_before, source_after)
+
+    def _compare(
         self,
+        pair: DealPair,
         run_id: str,
         req: RunRequest,
         step,
@@ -176,19 +185,21 @@ class RunPipeline:
         source_after: DealSource | None,
     ) -> dict[str, Any]:
         step("Loading base portfolio (P1)", 0.05)
-        deals_before, date_before = self._load_currency_deals(source_before, req.currency)
+        loaded_before, date_before = self._load_currency_deals(pair, pair.BEFORE, source_before, req.currency)
         evolution_summary: dict[str, Any] | None = None
 
         if source_after is not None:
             step("Loading comparison portfolio (P2)", 0.12)
-            deals_after, date_after = self._load_currency_deals(source_after, req.currency)
+            loaded_after, date_after = self._load_currency_deals(pair, pair.AFTER, source_after, req.currency)
             after_desc = source_after.describe()
         else:
             step(f"Generating evolved portfolio (+{req.evolve_months}M)", 0.12)
             evo_dict = dict(req.evolution_params or {})
             evo_dict["months"] = req.evolve_months or evo_dict.get("months", 3)
             evo_params = EvolutionParams.from_dict(evo_dict)
-            deals_after, evolution_summary = evolve_deals(deals_before, evo_params)
+            evolution = Evolution(lambda: pair.deals(pair.BEFORE), evo_params)
+            loaded_after = pair.load(pair.AFTER, evolution.deals())
+            evolution_summary = evolution.summary
             date_after = evolution_summary["report_date_to"]
             after_desc = f"evolved(+{evo_params.months}M)"
 
@@ -201,14 +212,14 @@ class RunPipeline:
 
         # Pick a deterministic sample of deal_ids for the EBM factor model.
         rng = random.Random(17)
-        all_ids = sorted({d["deal_id"] for d in deals_before} | {d["deal_id"] for d in deals_after})
-        sample_ids = all_ids if len(all_ids) <= self.panel_sample else rng.sample(all_ids, self.panel_sample)
-        sample_set = set(sample_ids)
+        n_ids = pair.total()
+        picked = set(range(n_ids) if n_ids <= self.panel_sample else rng.sample(range(n_ids), self.panel_sample))
+        sample_ids = [did for i, did in enumerate(pair.ids()) if i in picked]
+        pair.set_sample(sample_ids)
 
         prepayment = {"enabled": req.prepayment, "rates": dict(req.prepayment_rates)}
         tp = decompose_two_portfolios(
-            deals_before=deals_before,
-            deals_after=deals_after,
+            pair=pair,
             date_before=date_before,
             date_after=date_after,
             curves_before=curves_before,
@@ -267,25 +278,18 @@ class RunPipeline:
         ]
 
         step(f"EBM factor model on {_n(len(sample_ids))} deals", 0.82)
-        by1 = {d["deal_id"]: d for d in deals_before}
-        by2 = {d["deal_id"]: d for d in deals_after}
         panel_deals_1: list[DealRecord] = []
-        for d in deals_before:
-            if d["deal_id"] not in sample_set:
-                continue
+        for d, after in pair.sampled(pair.BEFORE):
             row = dict(d)
             row["prepayment_ratio"] = "0.0"
             row["rate_change_bp"] = "0.0"
             row["maturity_shift_months"] = "0.0"
-            row["deal_status"] = "continuing" if d["deal_id"] in by2 else "closing"
+            row["deal_status"] = "closing" if after is None else "continuing"
             panel_deals_1.append(row)
 
         panel_deals_2: list[DealRecord] = []
-        for d in deals_after:
-            if d["deal_id"] not in sample_set:
-                continue
+        for d, prev in pair.sampled(pair.AFTER):
             row = dict(d)
-            prev = by1.get(d["deal_id"])
             if prev is None:
                 row["prepayment_ratio"] = "0.0"
                 row["rate_change_bp"] = "0.0"
@@ -311,7 +315,7 @@ class RunPipeline:
         ])
         target = req.target if req.target in TARGETS or req.target.startswith("dnpv_") else "dnpv_worst_per_rub"
         factor_model = analyze_panel(panel, PanelSpec(target=target), FIELD_LABELS)
-        factor_model["sample"] = {"deals": len(sample_ids), "of": len(all_ids)}
+        factor_model["sample"] = {"deals": len(sample_ids), "of": n_ids}
 
         reliability, limitations = self._reliability(
             decomposition,
@@ -319,13 +323,13 @@ class RunPipeline:
             steps,
             n_periods=2,
             behaviour=None,
-            loaded=len(deals_before) + len(deals_after),
+            loaded=loaded_before + loaded_after,
             valued=tp["valued_before"] + tp["valued_after"],
             two_portfolio=True,
         )
-        if len(sample_ids) < len(all_ids):
+        if len(sample_ids) < n_ids:
             limitations.append(
-                f"The EBM factor model is trained on a random sample of {_n(len(sample_ids))} of {_n(len(all_ids))} "
+                f"The EBM factor model is trained on a random sample of {_n(len(sample_ids))} of {_n(n_ids)} "
                 "deals; totals, Shapley attribution and deal diff cover the full portfolios."
             )
 
@@ -339,13 +343,14 @@ class RunPipeline:
                 "dataset_after": req.dataset_after,
                 "report_date": date_before,
                 "report_date_after": date_after,
-                "loaded": len(deals_before),
-                "loaded_after": len(deals_after),
+                "loaded": loaded_before,
+                "loaded_after": loaded_after,
                 "valued": tp["valued_before"],
                 "valued_after": tp["valued_after"],
                 "excluded": [],
                 "excluded_total": tp["failed_total"],
             },
+            "cashflows": [c for c in tp["cashflows"] if c["id"]],
             "behaviour": {},
             "evolution": evolution_summary,
             "periods": periods,
@@ -375,17 +380,8 @@ class RunPipeline:
         """
         up = Upload()
         rng = random.Random(17)
-        in_flight: deque[Future] = deque()
 
-        def settle(f: Future) -> None:
-            r = f.result()
-            up.accepted += r["accepted"]
-            up.rejected_total += r["rejected_total"]
-            for x in r["rejected"]:
-                if len(up.rejected) < MAX_EXCLUDED:
-                    up.rejected.append({"deal_id": str(x.get("deal_id", "")), "reason": x["error"]})
-
-        with ThreadPoolExecutor(UPLOAD_PARALLEL) as pool:
+        def batches() -> Iterator[list[DealRecord]]:
             for batch in source.batches(UPLOAD_BATCH):
                 mine = []
                 for d in batch:
@@ -404,13 +400,16 @@ class RunPipeline:
                     up.matched += 1
                 if not mine:
                     continue
-                in_flight.append(pool.submit(session.upload, mine, currency))
-                while len(in_flight) >= UPLOAD_PARALLEL * 2:
-                    settle(in_flight.popleft())
+                yield mine
                 step(f"Loading deals: {_n(up.matched)} of {_n(up.rows)}",
                      0.02 + min(0.08, 0.08 * up.rows / max(up.rows + 1, 2_500_000)))
-            while in_flight:
-                settle(in_flight.popleft())
+
+        for r in upload_batches(session, batches(), currency):
+            up.accepted += r["accepted"]
+            up.rejected_total += r["rejected_total"]
+            for x in r["rejected"]:
+                if len(up.rejected) < MAX_EXCLUDED:
+                    up.rejected.append({"deal_id": str(x.get("deal_id", "")), "reason": x["error"]})
         up.sample = {d["deal_id"]: d for d in up.sample_seen}
         return up
 
@@ -515,6 +514,7 @@ class RunPipeline:
             "source": {"deals": source.describe(), "dataset": req.dataset, "report_date": report_date,
                        "loaded": up.accepted, "valued": sealed["valid"], "excluded": excluded,
                        "excluded_total": excluded_total},
+            "cashflows": [{"date": report_date, "id": sealed["cashflows"]}] if sealed.get("cashflows") else [],
             "behaviour": behaviour,
             "periods": periods,
             "decomposition": decomposition,

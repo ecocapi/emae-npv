@@ -12,6 +12,7 @@ from .adapters.llm.codex import CodexExplainer
 from .adapters.llm.openai_compat import OpenAICompatExplainer
 from .adapters.llm.template import TemplateExplainer
 from .adapters.postgres_repo import PostgresRunRepository
+from .application.analytics.factor_model import set_fit_workers
 from .application.datasets import DatasetService
 from .application.explanation import ExplainService
 from .application.pipeline import RunPipeline
@@ -52,6 +53,7 @@ def build(settings: Settings) -> Container:
     else:
         primary = template
     explain = ExplainService(primary, template, repo)
+    set_fit_workers(settings.fit_workers)
     pipeline = RunPipeline(deals, curves, calculator, repo, explain, settings.workers, settings.panel_sample)
     datasets = DatasetService(PostgresDatasetRepository(repo.pool, settings.datasets_dir), deals, CsvFileDealSource)
     return Container(settings, repo, calculator, curves, deals, explain, pipeline, primary, datasets)

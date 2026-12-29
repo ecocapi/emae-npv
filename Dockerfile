@@ -9,7 +9,9 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt \
 COPY backend/src ./src
 COPY backend/migrations ./migrations
 COPY data ./data
-ENV PYTHONPATH=/app/src \
+# without the cap glibc keeps a heap per thread and freed memory never goes back
+ENV MALLOC_ARENA_MAX=2 \
+    PYTHONPATH=/app/src \
     MIGRATIONS_DIR=/app/migrations \
     DEALS_SOURCE=/app/data/deals.csv \
     INDICATORS_CSV=/app/data/indicators.csv \

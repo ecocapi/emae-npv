@@ -59,7 +59,7 @@ class Session:
     def __init__(self):
         self.deals, self.kept, self.uploads, self.closed = {}, {}, 0, False
 
-    def upload(self, deals, currency):
+    def upload(self, deals, currency, group=None):
         self.uploads += 1
         ok = [d for d in deals if d["currency_id"] == currency]
         self.deals.update({d["deal_id"]: d for d in ok})
@@ -115,7 +115,7 @@ class Calc:
     def __init__(self):
         self.session = None
 
-    def open_portfolio(self, prepayment=None):
+    def open_portfolio(self, prepayment=None, keep_cashflows=True):
         self.prepayment = prepayment
         self.session = Session()
         return self.session

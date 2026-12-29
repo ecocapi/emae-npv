@@ -18,18 +18,23 @@ nonlinearity (scenario switching, convexity) and cross-factor interactions accur
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Callable
-from dataclasses import dataclass
+import heapq
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
 from datetime import date
-from itertools import combinations, product
+from itertools import combinations
 from typing import Any
 
 from ..domain.curves import BASE, CURVE_BUCKETS, ScenarioCurves, blend
 from ..domain.metrics import Valuation
 from ..domain.portfolio import DealRecord, expected_principal_at, roll_deal_scheduled
 from ..domain.shapley import exact_shapley
+from .deal_pair import CLOSED as KIND_CLOSED
+from .deal_pair import MATURED as KIND_MATURED
+from .deal_pair import NEW as KIND_NEW
+from .deal_pair import PREPAID, RATE, TERMS, DealPair
 from .ports import Calculator, CurveService, CurveSets, DealValues
+from .upload import in_batches, upload_batches
 
 MATURED = "matured_deals"
 CLOSED = "closed_deals"
@@ -75,9 +80,10 @@ TWO_PORTFOLIO_LABELS = {
     "curve_long": "Curve >5Y",
 }
 
-UPLOAD_BATCH = 25_000
 TOP_DEALS = 10
 MAX_DIFF_DEALS = 200
+MAX_DEAL_VALUES = 5_000  # portfolios up to this size get per-deal values for every deal
+DIFF_SAMPLE = 500  # in larger ones: this many deals of every kind of change
 
 _IGNORE_DIFF = frozenset({"report_dttm", "deal_report_dttm", "current_principal_amt", "accrued_interest"})
 _RATE_FIELDS = frozenset({
@@ -94,11 +100,17 @@ _RATE_FIELDS = frozenset({
 
 @dataclass
 class _GroupResult:
-    totals: dict[str, dict[str, float]]
-    deals: dict[str, DealValues]
-    valued: int
-    failed_total: int
-    failures: dict[str, str]
+    totals: dict[str, dict[str, float]] = field(default_factory=dict)
+    deals: dict[str, DealValues] = field(default_factory=dict)
+
+
+@dataclass
+class _PortfolioResult:
+    groups: dict[int, _GroupResult] = field(default_factory=dict)  # by kind of deal
+    valued: int = 0
+    failed_total: int = 0
+    failures: dict[str, str] = field(default_factory=dict)
+    cashflows: str | None = None
 
 
 def _float(val: str | None) -> float:
@@ -139,98 +151,102 @@ def _changed_categories(d1: DealRecord, d2: DealRecord) -> tuple[bool, bool]:
     return rate_changed, mat_changed
 
 
-def _make_state_deal(
+def _state_deal(
     d1: DealRecord,
     d2: DealRecord,
     t2: str,
     p_exp: float,
     alpha: float,
-    r_time: bool,
-    r_prepay: bool,
-    r_rate: bool,
-    r_mat: bool,
+    kind: int,
+    time: bool,
+    active: int,
 ) -> DealRecord:
-    """Constructs the exact counterfactual state of a continuing deal for coalition bits."""
-    if not (r_time or r_prepay or r_rate or r_mat):
-        return dict(d1)
-    if r_time and r_prepay and r_rate and r_mat:
-        return dict(d2)
+    """Counterfactual state of a continuing deal: only the `active` ones of its changes (`kind`) happened.
 
-    if r_time:
-        base = roll_deal_scheduled(d1, t2) or dict(d2)
-        base["report_dttm"] = t2
-        if (d2.get("deal_report_dttm") or "").strip():
-            base["deal_report_dttm"] = t2
-        sched_bal = p_exp
+    Before t2 the state is P1 with the active changes applied, on t2 it is P2 with the others
+    undone. So the states between P1 and P2 differ from both only by the changes they are named
+    after, and whatever is below the tolerances of `_classify` counts as passage of time.
+    """
+    if time:
+        source, base = roll_deal_scheduled(d1, t2) or d2, dict(d2)
+        fields = kind & ~active
+        if fields & PREPAID:
+            base["current_principal_amt"] = f"{p_exp:.2f}"
     else:
-        base = dict(d1)
-        sched_bal = _float(d1.get("current_principal_amt"))
+        source, base = d2, dict(d1)
+        fields = active
+        if fields & PREPAID:
+            balance = max(0.01, round(_float(d1.get("current_principal_amt")) * alpha, 2))
+            base["current_principal_amt"] = f"{balance:.2f}"
 
-    if r_rate:
-        for k in _RATE_FIELDS:
-            if k in d2:
-                base[k] = d2[k]
-            else:
-                base.pop(k, None)
-
-    if r_mat:
-        for k in (set(d1) | set(d2)) - _IGNORE_DIFF - _RATE_FIELDS:
-            if k in d2:
-                base[k] = d2[k]
-            else:
-                base.pop(k, None)
-
-    if r_prepay:
-        if r_time:
-            base["current_principal_amt"] = d2["current_principal_amt"]
+    names: set[str] = set()
+    if fields & RATE:
+        names |= _RATE_FIELDS
+    if fields & TERMS:
+        names |= (set(d1) | set(d2)) - _IGNORE_DIFF - _RATE_FIELDS
+    for k in names:
+        if k in source:
+            base[k] = source[k]
         else:
-            adj = max(0.01, round(sched_bal * alpha, 2))
-            base["current_principal_amt"] = f"{adj:.2f}"
-    else:
-        base["current_principal_amt"] = f"{sched_bal:.2f}"
-
+            base.pop(k, None)
     return base
 
 
-def _value_group(
+def _value_portfolio(
     calculator: Calculator,
-    deals: list[DealRecord],
+    groups: Iterable[tuple[int, Iterable[DealRecord]]],
     as_of: str,
     curve_sets: CurveSets,
     currency: str,
     prepayment: dict[str, Any] | None,
-    sample_ids: list[str] | None = None,
-) -> _GroupResult:
-    scenarios = list(curve_sets[0][1])
-    empty_totals = {name: {s: 0.0 for s in scenarios} for name, _ in curve_sets}
-    if not deals:
-        return _GroupResult(empty_totals, {}, 0, 0, {})
+    wanted: set[str],
+    keep_cashflows: bool = False,
+) -> _PortfolioResult:
+    """Totals of every group of deals (by kind) under every curve set, and per-deal values of
+    the `wanted` ones.
 
-    session = calculator.open_portfolio(prepayment)
+    Deals are streamed to the calculator batch by batch and not kept here.
+    """
+    out = _PortfolioResult()
+    count = accepted = 0
+    present: dict[str, int] = {}
+
+    def counted(kind: int, deals: Iterable[DealRecord]) -> Iterator[DealRecord]:
+        nonlocal count
+        for d in deals:
+            count += 1
+            if d["deal_id"] in wanted:
+                present[d["deal_id"]] = kind
+            yield d
+
+    session = calculator.open_portfolio(prepayment, keep_cashflows=keep_cashflows)
     try:
-        rejected_total = 0
-        failures: dict[str, str] = {}
-        for i in range(0, len(deals), UPLOAD_BATCH):
-            r = session.upload(deals[i : i + UPLOAD_BATCH], currency)
-            rejected_total += r.get("rejected_total", 0)
-            for item in r.get("rejected", []):
-                failures[str(item.get("deal_id", ""))] = item.get("error", "rejected")
+        for kind, deals in groups:
+            for r in upload_batches(session, in_batches(counted(kind, deals)), currency, group=str(kind)):
+                accepted += r["accepted"]
+                out.failed_total += r.get("rejected_total", 0)
+                for item in r.get("rejected", []):
+                    out.failures[str(item.get("deal_id", ""))] = item.get("error", "rejected")
+        if not accepted and not keep_cashflows:
+            return out  # every deal of a counterfactual state is rejected: it is worth nothing
         sealed = session.seal([as_of])
-        rejected_total += sealed.get("failed_total", 0)
+        out.cashflows = sealed.get("cashflows")
+        out.failed_total += sealed.get("failed_total", 0)
         for item in sealed.get("failures", []):
-            failures[str(item.get("deal_id", ""))] = item.get("error", "seal failed")
-        wanted = None
-        if sample_ids is not None:
-            present = {d["deal_id"] for d in deals}
-            wanted = [i for i in sample_ids if i in present]
-        v = session.value(
-            as_of,
-            curve_sets,
-            sample_ids=wanted,
-            only_ids=wanted if wanted is not None and len(wanted) == len(deals) else None,
-        )
-        failures.update(v.failures)
-        return _GroupResult(v.totals, v.deals, v.valued, rejected_total + v.failed_total, failures)
+            out.failures[str(item.get("deal_id", ""))] = item.get("error", "seal failed")
+        # values under every curve set come back only for `only_ids`; a sample gets the first set
+        every = len(present) == count
+        v = session.value(as_of, curve_sets, only_ids=list(present) if every else None)
+        out.failures.update(v.failures)
+        out.failed_total += v.failed_total
+        out.valued = v.valued
+        for name, g in v.groups.items():
+            out.groups[int(name)] = _GroupResult(g.totals)
+        if present:
+            values = v if every else session.value(as_of, curve_sets, only_ids=list(present))
+            for did, dv in values.deals.items():
+                out.groups[present[did]].deals[did] = dv
+        return out
     finally:
         session.close()
 
@@ -241,8 +257,7 @@ def _add_totals(acc: dict[str, float], part: dict[str, float]) -> None:
 
 
 def build_deal_diff(
-    deals_before: list[DealRecord],
-    deals_after: list[DealRecord],
+    pairs: Iterable[tuple[DealRecord | None, DealRecord | None]],
     date_before: str,
     date_after: str,
     npv_before: dict[str, dict[str, float]],
@@ -250,14 +265,10 @@ def build_deal_diff(
     worst_before: str,
     worst_after: str,
 ) -> dict[str, Any]:
-    """Direct deal-by-deal diff between P1 and P2, keyed by deal_id."""
-    by1 = {d["deal_id"]: d for d in deals_before}
-    by2 = {d["deal_id"]: d for d in deals_after}
-    all_ids = sorted(set(by1) | set(by2), key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
-
+    """Direct deal-by-deal diff between P1 and P2: totals over all deals, rows for the largest changes."""
     counts = {
-        "total_before": len(by1),
-        "total_after": len(by2),
+        "total_before": 0,
+        "total_after": 0,
         "continuing": 0,
         "new": 0,
         "closed": 0,
@@ -269,11 +280,14 @@ def build_deal_diff(
     }
     principal_before_sum = principal_after_sum = prepayment_total = 0.0
     rate_w1 = rate_w2 = 0.0
-    rows: list[dict[str, Any]] = []
+    deals_total = 0
 
-    for did in all_ids:
-        d1 = by1.get(did)
-        d2 = by2.get(did)
+    def row(d1: DealRecord | None, d2: DealRecord | None) -> dict[str, Any]:
+        nonlocal principal_before_sum, principal_after_sum, prepayment_total, rate_w1, rate_w2, deals_total
+        did = (d1 or d2)["deal_id"]
+        deals_total += 1
+        counts["total_before"] += d1 is not None
+        counts["total_after"] += d2 is not None
         p1 = _float(d1.get("current_principal_amt")) if d1 else 0.0
         p2 = _float(d2.get("current_principal_amt")) if d2 else 0.0
         r1 = _float(d1.get("interest_rate")) if d1 else None
@@ -348,7 +362,7 @@ def build_deal_diff(
         ref = d2 or d1 or {}
         rem1 = _rem_months(d1, date_before) if d1 else None
         rem2 = _rem_months(d2, date_after) if d2 else None
-        rows.append({
+        return {
             "deal_id": did,
             "status": status,
             "discriminator": ref.get("discriminator", ""),
@@ -374,9 +388,14 @@ def build_deal_diff(
             "dnpv_worst_after": round(dw2, 2),
             "dnpv_worst_change": round(dw2 - dw1, 2),
             "changed_fields": changed_fields,
-        })
+        }
 
-    rows_sorted = sorted(rows, key=lambda r: (-abs(r["npv_base_change"]), -abs(r["principal_change"])))
+    def order(r: dict[str, Any]) -> tuple:
+        did = r["deal_id"]
+        return (-abs(r["npv_base_change"]), -abs(r["principal_change"]),
+                (0, int(did), "") if did.isdigit() else (1, 0, did))
+
+    rows = heapq.nsmallest(MAX_DIFF_DEALS, (row(d1, d2) for d1, d2 in pairs), key=order)
     return {
         "from": date_before,
         "to": date_after,
@@ -389,14 +408,32 @@ def build_deal_diff(
             "avg_rate_before": round(rate_w1 / principal_before_sum, 6) if principal_before_sum > 0 else 0.0,
             "avg_rate_after": round(rate_w2 / principal_after_sum, 6) if principal_after_sum > 0 else 0.0,
         },
-        "deals": rows_sorted[:MAX_DIFF_DEALS],
-        "deals_total": len(rows),
+        "deals": rows,
+        "deals_total": deals_total,
     }
 
 
+def _classify(pair: DealPair, date_after: str) -> Iterator[tuple[str, int, float | None, float | None]]:
+    """What happened to every deal between the states; for continuing ones also their expected balance."""
+    for d1, d2 in pair.pairs():
+        if d1 is None:
+            yield d2["deal_id"], KIND_NEW, None, None
+            continue
+        p_exp = expected_principal_at(d1, date_after)
+        if d2 is None:
+            yield d1["deal_id"], KIND_MATURED if p_exp is None else KIND_CLOSED, None, None
+            continue
+        p2 = _float(d2.get("current_principal_amt"))
+        if p_exp is None:
+            p_exp = p2
+        prepaid = abs(p2 - p_exp) > max(1.0, 0.001 * max(p_exp, 1.0))
+        rate, terms = _changed_categories(d1, d2)
+        kind = PREPAID * prepaid + RATE * rate + TERMS * terms
+        yield d1["deal_id"], kind, p_exp, (p2 / p_exp) if p_exp > 0 else 1.0
+
+
 def decompose_two_portfolios(
-    deals_before: list[DealRecord],
-    deals_after: list[DealRecord],
+    pair: DealPair,
     date_before: str,
     date_after: str,
     curves_before: ScenarioCurves,
@@ -432,82 +469,71 @@ def decompose_two_portfolios(
             sc = curve_service.shock(blended_base)
         curve_sets.append((cname, sc.all()))
 
-    by1 = {d["deal_id"]: d for d in deals_before}
-    by2 = {d["deal_id"]: d for d in deals_after}
+    # Group continuing deals by what changed (prepayment, rate, terms): every group needs only
+    # the counterfactual states of its own changes.
+    pair.classify(_classify(pair, date_after))
+    kinds = pair.kinds()
+    continuing = [k for k in kinds if k < KIND_MATURED]
 
-    closed_deals: list[DealRecord] = []
-    matured_deals: list[DealRecord] = []
-    new_deals: list[DealRecord] = [d for did, d in by2.items() if did not in by1]
+    if pair.total() <= MAX_DEAL_VALUES:
+        wanted = set(pair.ids())
+    else:
+        # every kind of change is represented; unchanged deals come only from the sample
+        wanted = set(sample_ids or [])
+        for kind in kinds:
+            if kind != 0:
+                wanted.update(pair.kind_ids(kind, DIFF_SAMPLE))
 
-    # Group continuing deals by their exact change-flag pattern (has_prepay, has_rate, has_mat)
-    # so we only evaluate the minimal set of counterfactual states per bucket.
-    buckets: dict[tuple[bool, bool, bool], list[tuple[DealRecord, DealRecord, float, float]]] = defaultdict(list)
-    for did, d1 in by1.items():
-        d2 = by2.get(did)
-        p_exp = expected_principal_at(d1, date_after)
-        if d2 is None:
-            if p_exp is None:
-                matured_deals.append(d1)
-            else:
-                closed_deals.append(d1)
-            continue
-        p2 = _float(d2.get("current_principal_amt"))
-        p_exp_val = p_exp if p_exp is not None else p2
-        alpha = (p2 / p_exp_val) if p_exp_val > 0 else 1.0
-        has_prepay = abs(p2 - p_exp_val) > max(1.0, 0.001 * max(p_exp_val, 1.0))
-        has_rate, has_mat = _changed_categories(d1, d2)
-        buckets[(has_prepay, has_rate, has_mat)].append((d1, d2, p_exp_val, alpha))
+    def value(groups: Iterable[tuple[int, Iterable[DealRecord]]], as_of: str,
+              keep_cashflows: bool = False) -> _PortfolioResult:
+        return _value_portfolio(calculator, groups, as_of, curve_sets, currency, prepayment_cfg, wanted,
+                                keep_cashflows)
 
-    diff_ids_set = set(sample_ids or []) | set(by1) | set(by2)
-    if len(diff_ids_set) > 5000:
-        changed_ids = [
-            item[0]["deal_id"]
-            for pat, items in buckets.items()
-            if any(pat)
-            for item in items[:500]
-        ]
-        diff_ids_set = (
-            set(sample_ids or [])
-            | {d["deal_id"] for d in closed_deals[:500]}
-            | {d["deal_id"] for d in new_deals[:500]}
-            | {d["deal_id"] for d in matured_deals[:500]}
-            | set(changed_ids)
-        )
-    wanted_ids = sorted(diff_ids_set)
+    # The two portfolios themselves are the states "nothing happened" and "everything happened" of
+    # all deals. One portfolio is open at a time: the calculator holds only a few of them.
+    step("Valuing base portfolio (P1)", 0.25)
+    p1 = value(((k, pair.state_of_kind(pair.BEFORE, k)) for k in kinds if k != KIND_NEW), date_before, True)
+    step("Valuing comparison portfolio (P2)", 0.45)
+    p2 = value(((k, pair.state_of_kind(pair.AFTER, k)) for k in kinds if k not in (KIND_MATURED, KIND_CLOSED)),
+               date_after, True)
 
-    step("Valuing closed, new, and matured deals", 0.25)
-    g_closed = _value_group(calculator, closed_deals, date_before, curve_sets, currency, prepayment_cfg, wanted_ids)
-    g_matured = _value_group(calculator, matured_deals, date_before, curve_sets, currency, prepayment_cfg, wanted_ids)
-    g_new = _value_group(calculator, new_deals, date_after, curve_sets, currency, prepayment_cfg, wanted_ids)
+    # What lies between: (passage of time, changes that happened) -> kinds of deals that have such a state.
+    between: dict[tuple[bool, int], list[int]] = {}
+    for time in (False, True):
+        for active in range(PREPAID + RATE + TERMS + 1):
+            if with_state := [k for k in continuing if active & ~k == 0 and active != (k if time else 0)]:
+                between[time, active] = with_state
 
-    # Evaluate each non-empty continuing-deal bucket over only its active internal flags.
-    bucket_jobs: list[tuple[tuple[bool, bool, bool], tuple[bool, bool, bool, bool]]] = []
-    for pat in buckets:
-        hp, hr, hm = pat
-        for rt, rp, rr, rm in product(
-            (False, True),
-            (False, True) if hp else (False,),
-            (False, True) if hr else (False,),
-            (False, True) if hm else (False,),
-        ):
-            bucket_jobs.append((pat, (rt, rp, rr, rm)))
-
-    g_buckets: dict[tuple[tuple[bool, bool, bool], tuple[bool, bool, bool, bool]], _GroupResult] = {}
-    for idx, (pat, state_bits) in enumerate(bucket_jobs, start=1):
-        step(f"Valuing counterfactual state {idx}/{len(bucket_jobs)}", 0.30 + 0.42 * idx / max(len(bucket_jobs), 1))
-        rt, rp, rr, rm = state_bits
-        state_deals = [
-            _make_state_deal(d1, d2, date_after, p_exp, alpha, rt, rp, rr, rm)
-            for d1, d2, p_exp, alpha in buckets[pat]
-        ]
-        as_of = date_after if rt else date_before
-        g_buckets[(pat, state_bits)] = _value_group(
-            calculator, state_deals, as_of, curve_sets, currency, prepayment_cfg, wanted_ids
+    states: dict[tuple[bool, int], _PortfolioResult] = {}
+    for idx, ((time, active), with_state) in enumerate(between.items(), start=1):
+        step(f"Valuing counterfactual state {idx}/{len(between)}", 0.62 + 0.14 * idx / len(between))
+        states[time, active] = value(
+            ((k, (_state_deal(d1, d2, date_after, p_exp, alpha, k, time, active)
+                  for d1, d2, p_exp, alpha in pair.of_kind(k))) for k in with_state),
+            date_after if time else date_before,
         )
 
-    def _bucket_state(pat: tuple[bool, bool, bool], rt: bool, rp: bool, rr: bool, rm: bool) -> _GroupResult:
-        hp, hr, hm = pat
-        return g_buckets[(pat, (rt, rp and hp, rr and hr, rm and hm))]
+    def _state(kind: int, time: bool, happened: int) -> _GroupResult:
+        active = happened & kind
+        if not time and not active:
+            source = p1
+        elif time and active == kind:
+            source = p2
+        else:
+            source = states[time, active]
+        return source.groups.get(kind, _GroupResult())
+
+    def _sources(c: frozenset[str]) -> list[_GroupResult]:
+        """Where the values of every group of deals come from in coalition `c`."""
+        happened = PREPAID * (PREPAYMENT in c) + RATE * (RATE_CHANGE in c) + TERMS * (MATURITY_CHANGE in c)
+        out = [_state(k, SCHEDULED_AMORT in c, happened) for k in continuing]
+        if MATURED not in c:
+            out.append(p1.groups.get(KIND_MATURED, _GroupResult()))
+        if CLOSED not in c:
+            out.append(p1.groups.get(KIND_CLOSED, _GroupResult()))
+        if NEW in c:
+            out.append(p2.groups.get(KIND_NEW, _GroupResult()))
+        return out
 
     # Assemble exact coalition Valuation for every coalition S subset of factors.
     coalitions = [frozenset(c) for k in range(len(factors) + 1) for c in combinations(factors, k)]
@@ -516,24 +542,14 @@ def decompose_two_portfolios(
 
     coalition_vals: dict[frozenset[str], Valuation] = {}
     for c in coalitions:
-        rt = SCHEDULED_AMORT in c
-        rp = PREPAYMENT in c
-        rr = RATE_CHANGE in c
-        rm = MATURITY_CHANGE in c
         c_curve = frozenset(f for f in c if f in curve_factors)
         cname = curve_map[c_curve]
 
         tot = {s: 0.0 for s in scenarios}
-        if MATURED not in c:
-            _add_totals(tot, g_matured.totals[cname])
-        if CLOSED not in c:
-            _add_totals(tot, g_closed.totals[cname])
-        if NEW in c:
-            _add_totals(tot, g_new.totals[cname])
-        for pat in buckets:
-            _add_totals(tot, _bucket_state(pat, rt, rp, rr, rm).totals[cname])
+        for g in _sources(c):
+            _add_totals(tot, g.totals.get(cname, {}))
 
-        as_of = date_after if rt else date_before
+        as_of = date_after if SCHEDULED_AMORT in c else date_before
         c_date = date_after if c_curve else date_before
         coalition_vals[c] = Valuation(report_date=as_of, curve_date=c_date, npv=tot)
 
@@ -542,22 +558,11 @@ def decompose_two_portfolios(
     val_end = coalition_vals[full]
 
     def _collect_deal_npvs(c: frozenset[str], all_scenarios: bool = False) -> dict[str, Any]:
-        rt = SCHEDULED_AMORT in c
-        rp = PREPAYMENT in c
-        rr = RATE_CHANGE in c
-        rm = MATURITY_CHANGE in c
         c_curve = frozenset(f for f in c if f in curve_factors)
         ci = curve_idx[curve_map[c_curve]]
         out: dict[str, Any] = {}
-        sources = [_bucket_state(pat, rt, rp, rr, rm).deals for pat in buckets]
-        if MATURED not in c:
-            sources.append(g_matured.deals)
-        if CLOSED not in c:
-            sources.append(g_closed.deals)
-        if NEW in c:
-            sources.append(g_new.deals)
-        for src in sources:
-            for did, dv in src.items():
+        for g in _sources(c):
+            for did, dv in g.deals.items():
                 if ci < len(dv.npv):
                     out[did] = dv.npv[ci] if all_scenarios else dv.npv[ci].get(BASE, 0.0)
         return out
@@ -565,39 +570,24 @@ def decompose_two_portfolios(
     npv_before_all = _collect_deal_npvs(empty, all_scenarios=True)
     npv_after_all = _collect_deal_npvs(full, all_scenarios=True)
 
-    start_failures = {**g_closed.failures, **g_matured.failures}
-    end_failures = dict(g_new.failures)
-    valued_before = g_closed.valued + g_matured.valued
-    valued_after = g_new.valued
-    failed_total = g_closed.failed_total + g_matured.failed_total + g_new.failed_total
-    for pat in buckets:
-        g0 = _bucket_state(pat, False, False, False, False)
-        g1 = _bucket_state(pat, True, True, True, True)
-        start_failures.update(g0.failures)
-        end_failures.update(g1.failures)
-        valued_before += g0.valued
-        valued_after += g1.valued
-        failed_total += g0.failed_total + g1.failed_total
-
     val_start_full = Valuation(
         report_date=date_before,
         curve_date=date_before,
         npv=val_start.npv,
         deal_npv=npv_before_all,
-        failed=start_failures,
+        failed=p1.failures,
     )
     val_end_full = Valuation(
         report_date=date_after,
         curve_date=date_after,
         npv=val_end.npv,
         deal_npv=npv_after_all,
-        failed=end_failures,
+        failed=p2.failures,
     )
 
     step("Computing exact 8-factor Shapley attribution and deal diff", 0.78)
     deal_diff = build_deal_diff(
-        deals_before,
-        deals_after,
+        pair.pairs(),
         date_before,
         date_after,
         npv_before_all,
@@ -681,16 +671,17 @@ def decompose_two_portfolios(
     return {
         "valuation_before": val_start_full,
         "valuation_after": val_end_full,
-        "valued_before": valued_before,
-        "valued_after": valued_after,
-        "failed_total": failed_total,
+        "valued_before": p1.valued,
+        "valued_after": p2.valued,
+        "failed_total": p1.failed_total + p2.failed_total,
+        "cashflows": [{"date": date_before, "id": p1.cashflows}, {"date": date_after, "id": p2.cashflows}],
         "decomposition": decomposition,
         "deal_diff": deal_diff,
         "counts": {
-            "matured": len(matured_deals),
-            "closed": len(closed_deals),
-            "new": len(new_deals),
-            "continuing_static": len(buckets.get((False, False, False), [])),
-            "continuing_changed": sum(len(v) for k, v in buckets.items() if any(k)),
+            "matured": kinds.get(KIND_MATURED, 0),
+            "closed": kinds.get(KIND_CLOSED, 0),
+            "new": kinds.get(KIND_NEW, 0),
+            "continuing_static": kinds.get(0, 0),
+            "continuing_changed": sum(n for k, n in kinds.items() if 0 < k < KIND_MATURED),
         },
     }

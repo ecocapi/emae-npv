@@ -26,6 +26,7 @@ class Settings:
     codex_home: str | None
     workers: int
     panel_sample: int
+    fit_workers: int
     migrations: Path
     datasets_dir: Path
 
@@ -53,6 +54,7 @@ class Settings:
             codex_home=env("CODEX_HOME") or None,
             workers=int(env("WORKERS", "2")),
             panel_sample=int(env("PANEL_SAMPLE", "5000")),
+            fit_workers=int(env("FIT_WORKERS") or min(4, os.process_cpu_count() or 1)),
             migrations=Path(env("MIGRATIONS_DIR", str(ROOT / "migrations"))),
             datasets_dir=Path(env("DATASETS_DIR", str(ROOT.parent / "data" / "datasets"))),
         )
